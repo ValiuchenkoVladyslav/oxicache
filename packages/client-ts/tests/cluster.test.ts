@@ -27,6 +27,7 @@ import { keyOn, must, until } from "./must";
 import { over } from "./over";
 import {
   CA_PEM,
+  connect,
   freePort,
   SERVER_PEM,
   startServer,
@@ -118,7 +119,7 @@ describe("routing", () => {
 
   test("one server takes everything, ring or no ring", async () => {
     const { fakes: servers, nodes } = fakes(1);
-    const c = await cluster({ ...opts(nodes) });
+    const c = await cluster(opts(nodes));
     await c.set("a", 1);
     await c.set("b", 2);
     expect(c.nodeFor("anything")).toBe("10.0.0.0:4433");
@@ -130,7 +131,7 @@ describe("routing", () => {
 
   test("keys are bytes, not only strings", async () => {
     const { nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes) });
+    const c = await cluster(opts(nodes));
     const key = new TextEncoder().encode("user:7");
     await c.set(key, 7);
     expect(await c.get<number>(key)).toBe(7);
@@ -331,7 +332,7 @@ describe("failover", () => {
       minUp: 1,
       homeAfterMs: 30_000,
     });
-    const c = await cluster({ ...opts(nodes) });
+    const c = await cluster(opts(nodes));
     const key = keyOn(c, "10.0.0.0:4433");
     must(servers[0]).fail = new ClosedError();
     expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
@@ -347,7 +348,7 @@ describe("failover", () => {
     // A transport that counts its setbacks, as `tcp` does.
     const server = must(servers[0]) as Fake & { setbacks: number };
     server.setbacks = 0;
-    const c = await cluster({ ...opts(nodes) });
+    const c = await cluster(opts(nodes));
     const key = keyOn(c, "10.0.0.0:4433");
     // One lost connection fails five calls: one failure of the two allowed.
     server.fail = new ClosedError();
@@ -393,7 +394,7 @@ describe("failover", () => {
 
   test("a value that cannot be decoded is an error in its place in a batch", async () => {
     const { fakes: servers, nodes } = fakes(1);
-    const c = await cluster({ ...opts(nodes) });
+    const c = await cluster(opts(nodes));
     // A string of five bytes, without them.
     must(servers[0]).store.set("bad", Uint8Array.of(0xa5));
     const ops = [op.set("a", 1), op.get("bad"), op.get<number>("a")] as const;
@@ -504,7 +505,7 @@ describe("batches", () => {
 
   test("an empty batch asks nobody", async () => {
     const { fakes: servers, nodes } = fakes(2);
-    const c = await cluster({ ...opts(nodes) });
+    const c = await cluster(opts(nodes));
     counted(servers);
     expect(await c.batch([])).toEqual([]);
     expect(servers.map((s) => s.seen)).toEqual([0, 0]);
@@ -562,14 +563,14 @@ describe("batches", () => {
     const keys = Array.from({ length: 30 }, (_, i) => `item:${i}`);
     expect(c.batch(keys.map((k) => op.get(k)))).rejects.toThrow(REPLIES);
     // And from the only server, which gets the batch whole.
-    const one = await cluster({ ...opts(nodes.slice(0, 1)) });
+    const one = await cluster(opts(nodes.slice(0, 1)));
     expect(one.batch([op.get("a")])).rejects.toThrow(REPLIES);
   });
 });
 
 describe("opening and closing", () => {
   test("a cluster needs at least one server, and takes each once", async () => {
-    expect(cluster({ ...opts([]) })).rejects.toThrow(AT_LEAST_ONE);
+    expect(cluster(opts([]))).rejects.toThrow(AT_LEAST_ONE);
     let opened = 0;
     const open = () => {
       opened++;
@@ -674,17 +675,17 @@ describe("opening and closing", () => {
       name: `10.0.0.${i}:4433`,
       open: () => Promise.reject(new Error(`refused ${i}`)),
     }));
-    expect(cluster({ ...opts(nodes) })).rejects.toThrow(REFUSED);
+    expect(cluster(opts(nodes))).rejects.toThrow(REFUSED);
   });
 
   test("a token one server refuses fails the cluster without a log", async () => {
     const { fakes: servers, nodes } = fakes(2);
-    for (const s of servers) s.who = { ...s.who, hasLog: false };
+    for (const s of servers) s.become({ hasLog: false });
     const picky: Node = {
       name: "10.0.0.2:4433",
       open: () => Promise.reject(new StatusError(Status.Unauthorized, "no")),
     };
-    expect(cluster({ ...opts([...nodes, picky]) })).rejects.toBeInstanceOf(
+    expect(cluster(opts([...nodes, picky]))).rejects.toBeInstanceOf(
       StatusError,
     );
     await Bun.sleep(0);
@@ -694,14 +695,14 @@ describe("opening and closing", () => {
 
   test("a server that does not speak the protocol fails the cluster without a log", async () => {
     const { fakes: servers, nodes } = fakes(2);
-    for (const s of servers) s.who = { ...s.who, hasLog: false };
+    for (const s of servers) s.become({ hasLog: false });
     const other: Node = {
       name: "10.0.0.2:4433",
       open: () => Promise.reject(new DecodeError("invalid status byte 72")),
     };
-    await expect(
-      cluster({ ...opts([...nodes, other]) }),
-    ).rejects.toBeInstanceOf(DecodeError);
+    await expect(cluster(opts([...nodes, other]))).rejects.toBeInstanceOf(
+      DecodeError,
+    );
     expect(servers.map((s) => s.isOpen)).toEqual([false, false]);
   });
 
@@ -732,7 +733,7 @@ describe("opening and closing", () => {
       open: (host) => {
         opened++;
         const f = new Fake("n");
-        f.who = { ...f.who, instance: host };
+        f.become({ instance: host });
         const ping = f.ping.bind(f);
         // Closed while the cluster asks both who is still there.
         f.ping = async () => {
@@ -911,49 +912,37 @@ describe("over the http transport", () => {
 
 describe("servers of different kinds", () => {
   test("each has its own tls and token", async () => {
-    const [tls, plain] = await Promise.all([
-      startServer({ OXICACHE_TLS_CERT: SERVER_PEM }),
-      startServer({ OXICACHE_TOKEN: "other" }),
-    ]);
-    try {
-      const c = await cluster({
-        servers: [`localhost:${tls.port}`, `127.0.0.1:${plain.port}`],
-        open: (host, port) =>
-          host === "localhost"
-            ? tcp({ host, port, token: "any", tls: { ca: CA_PEM } })
-            : tcp({ host, port, token: "other" }),
-      });
-      expect(c.live()).toEqual([tls.name, plain.name]);
-      const keys = Array.from({ length: 60 }, (_, i) => `mixed:${i}`);
-      expect(new Set(keys.map((k) => c.nodeFor(k))).size).toBe(2);
-      await c.batch(keys.map((k, i) => op.set(k, i)));
-      expect(await Promise.all(keys.map((k) => c.get<number>(k)))).toEqual(
-        keys.map((_, i) => i),
-      );
-      c.close();
-    } finally {
-      await Promise.all([tls.stop(), plain.stop()]);
-    }
+    await using tls = await startServer({ OXICACHE_TLS_CERT: SERVER_PEM });
+    await using plain = await startServer({ OXICACHE_TOKEN: "other" });
+    const c = await cluster({
+      servers: [`localhost:${tls.port}`, `127.0.0.1:${plain.port}`],
+      open: (host, port) =>
+        host === "localhost"
+          ? tcp({ host, port, token: "any", tls: { ca: CA_PEM } })
+          : tcp({ host, port, token: "other" }),
+    });
+    expect(c.live()).toEqual([tls.name, plain.name]);
+    const keys = Array.from({ length: 60 }, (_, i) => `mixed:${i}`);
+    expect(new Set(keys.map((k) => c.nodeFor(k))).size).toBe(2);
+    await c.batch(keys.map((k, i) => op.set(k, i)));
+    expect(await Promise.all(keys.map((k) => c.get<number>(k)))).toEqual(
+      keys.map((_, i) => i),
+    );
+    c.close();
   });
 });
 
 describe("a server with another token", () => {
   test("is an error without a log, and what all refuse is one", async () => {
-    const [good, picky] = await Promise.all([
-      startServer(),
-      startServer({ OXICACHE_TOKEN: "other" }),
-    ]);
-    try {
-      for (const servers of [[good, picky], [picky]]) {
-        const failed = cluster({
-          servers: servers.map((s) => `127.0.0.1:${s.port}`),
-          open: (host, port) => tcp({ host, port, token: "any" }),
-        });
-        // biome-ignore lint/performance/noAwaitInLoops: one after the other
-        await expect(failed).rejects.toThrow(UNAUTHORIZED);
-      }
-    } finally {
-      await Promise.all([good.stop(), picky.stop()]);
+    await using good = await startServer();
+    await using picky = await startServer({ OXICACHE_TOKEN: "other" });
+    for (const servers of [[good, picky], [picky]]) {
+      const failed = cluster({
+        servers: servers.map((s) => `127.0.0.1:${s.port}`),
+        open: (host, port) => tcp({ host, port, token: "any" }),
+      });
+      // biome-ignore lint/performance/noAwaitInLoops: one after the other
+      await expect(failed).rejects.toThrow(UNAUTHORIZED);
     }
   });
 });
@@ -979,11 +968,7 @@ describe("over real servers", () => {
   test("keys land on the server the ring names", async () => {
     const keys = Array.from({ length: 60 }, (_, i) => `real:${i}`);
     await Promise.all(keys.map((k, i) => c.set(k, i)));
-    const direct = await Promise.all(
-      servers.map((s) =>
-        over(tcp({ host: "127.0.0.1", port: s.port, token: "any" })),
-      ),
-    );
+    const direct = await Promise.all(servers.map((s) => connect(s)));
     const held = await Promise.all(
       direct.map((d) => Promise.all(keys.map((k) => d.get<number>(k)))),
     );

@@ -16,7 +16,7 @@ import {
 import { isSame, MovedError } from "../src/transport";
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
-import { HEADER_LEN, Status } from "../src/wire";
+import { decodeReplies, HEADER_LEN, Status } from "../src/wire";
 import type { Fake } from "./fake";
 import { Line } from "./line";
 import { keyOn, must, until } from "./must";
@@ -62,16 +62,9 @@ function opsOf(frame: Uint8Array): [Op, string][] {
   const body = frame.subarray(HEADER_LEN);
   const o = frame[0] as Op;
   if (o !== Op.Batch) return [[o, keyOf(o, body)]];
-  const ops: [Op, string][] = [];
-  const view = new DataView(body.buffer, body.byteOffset, body.length);
-  for (let at = 4; at < body.length; ) {
-    const len = view.getUint32(at + 1, true);
-    const item = body.subarray(at + HEADER_LEN, at + HEADER_LEN + len);
-    const one = body[at] as Op;
-    ops.push([one, keyOf(one, item)]);
-    at += HEADER_LEN + len;
-  }
-  return ops;
+  // An item is laid out as a reply is.
+  const items = decodeReplies(body);
+  return items.map((i) => [i.status, keyOf(i.status, i.body)]);
 }
 
 function keyOf(o: Op, body: Uint8Array): string {
@@ -102,7 +95,7 @@ async function two(options: Partial<ClusterOptions> = {}, hasLog = true) {
   const w = new World();
   const hangs = w.add("a:1", "hangs");
   const takes = w.add("a:2", "takes");
-  for (const f of [hangs, takes]) f.who = { ...f.who, hasLog };
+  for (const f of [hangs, takes]) f.become({ hasLog });
   const lost = recorded(hangs, (o) => o !== Op.Ping);
   const told = recorded(takes, () => false);
   const failover = { failures: 100 };
@@ -155,7 +148,7 @@ describe("an update that was not answered", () => {
     const failover = { failures: 100 };
     const asked = ["hangs", "without", "with"].map((called, i) => {
       const fake = w.add(`a:${i + 1}`, called);
-      fake.who = { ...fake.who, hasLog: called !== "without" };
+      fake.become({ hasLog: called !== "without" });
       return recorded(fake, (o) => i === 0 && o === Op.Set);
     });
     const two = await w.cluster({ servers: ["a:1", "a:2"], failover });
@@ -211,7 +204,7 @@ describe("an update that was not answered", () => {
     for (const hasLog of [true, false]) {
       const w = new World();
       const fake = w.add("a:1");
-      fake.who = { ...fake.who, hasLog };
+      fake.become({ hasLog });
       const asked = recorded(fake, (o) => o === Op.Set);
       // biome-ignore lint/performance/noAwaitInLoops: one after the other
       const c = await w.cluster({ failover: { failures: 2 } });
@@ -230,18 +223,14 @@ describe("an update that was not answered", () => {
   });
 
   test("one that nobody deletes is told of", async () => {
-    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
-    try {
-      const w = new World();
-      recorded(w.add("a:1"), (o) => o !== Op.Ping);
-      const c = await w.cluster({ failover: { failures: 100 } });
-      await expect(c.set("k", 1)).rejects.toBeInstanceOf(ClosedError);
-      expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn.mock.calls[0]?.[0]).toMatch(NOT_MADE_UP_FOR);
-      c.close();
-    } finally {
-      warn.mockRestore();
-    }
+    using warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    const w = new World();
+    recorded(w.add("a:1"), (o) => o !== Op.Ping);
+    const c = await w.cluster({ failover: { failures: 100 } });
+    await expect(c.set("k", 1)).rejects.toBeInstanceOf(ClosedError);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toMatch(NOT_MADE_UP_FOR);
+    c.close();
   });
 
   test("servers are asked until one deletes it", async () => {

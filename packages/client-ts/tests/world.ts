@@ -1,4 +1,5 @@
 /** Fake servers at addresses, and clients of them. */
+import { spyOn } from "bun:test";
 import {
   type Client,
   type ClusterOptions,
@@ -7,6 +8,7 @@ import {
   type Transport,
 } from "../src/index";
 import { Fake } from "./fake";
+import { must } from "./must";
 
 /** Longer than any test. */
 export const NEVER = 3_600_000;
@@ -25,9 +27,14 @@ export class World {
   add(addr: string, name = addr, instance = "0"): Fake {
     const [zone = ""] = addr.split(":");
     const fake = new Fake(name, zone);
-    fake.who = { ...fake.who, instance };
+    fake.become({ instance });
     this.fakes.set(addr, fake);
     return fake;
+  }
+
+  /** The server at `addr`. */
+  at(addr: string): Fake {
+    return must(this.fakes.get(addr));
   }
 
   open = (host: string, port: number): Promise<Transport> => {
@@ -66,8 +73,7 @@ export class World {
 
   /** Have no server have an invalidation log. */
   withoutLog(): this {
-    for (const fake of this.fakes.values())
-      fake.who = { ...fake.who, hasLog: false };
+    for (const fake of this.fakes.values()) fake.become({ hasLog: false });
     return this;
   }
 
@@ -76,6 +82,15 @@ export class World {
     for (const [addr, fake] of this.fakes)
       if (addr.startsWith(`${zone}:`)) fake.fail = e;
   }
+}
+
+/** Have each timer take what `ms` makes of its time, until this is disposed of. */
+export function timed(ms: (asked: number) => number) {
+  const { setTimeout: real } = globalThis;
+  return spyOn(globalThis, "setTimeout").mockImplementation(((
+    f: () => void,
+    asked: number,
+  ) => real(f, ms(asked))) as typeof setTimeout);
 }
 
 /** A fake that answers what `hold` says to only once it is let go. */

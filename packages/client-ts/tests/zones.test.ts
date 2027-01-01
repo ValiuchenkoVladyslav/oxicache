@@ -14,11 +14,13 @@ import {
   test,
 } from "bun:test";
 import {
+  type BatchOp,
   type Client,
   ClosedError,
   type ClusterOptions,
   type ClusterZone,
   cluster,
+  type Discovery,
   IdentityError,
   MovedError,
   NoRouteError,
@@ -35,7 +37,7 @@ import { DecodeError, type Reply } from "../src/wire";
 import { Line } from "./line";
 import { keyOn, must, until } from "./must";
 import { connect, startServer, type TestServer } from "./server";
-import { holding, NEVER, quick, World } from "./world";
+import { holding, NEVER, quick, timed, World } from "./world";
 
 const NO_ANSWER = /no server answered/;
 const NAMED = /all named "n"/;
@@ -75,14 +77,15 @@ async function untilIn(c: Client, zone: string): Promise<void> {
   }
 }
 
-/** A zone where `find` says, asked all the time; an address stays for good. */
-function looked(name: string, find: () => string[]): ClusterZone {
-  const discover = {
-    lookup: async () => find(),
-    refreshMs: 1,
-    removeAfter: NEVER,
-    onError: () => undefined,
-  };
+/** A zone where `lookup` says, asked all the time; an address that it does not
+ * say is gone at once. But for what `but` has. */
+function looked(
+  name: string,
+  lookup: Discovery["lookup"],
+  but: Partial<Discovery> = {},
+) {
+  const onError = (): unknown => undefined;
+  const discover = { lookup, refreshMs: 1, removeAfter: 1, onError, ...but };
   return { name, discover };
 }
 
@@ -167,13 +170,13 @@ describe("the zone in use", () => {
     w.fail("c", new ClosedError());
     await untilIn(c, "a");
     // What it left it is no longer connected to.
-    expect(w.fakes.get("c:1")?.isOpen).toBe(false);
+    expect(w.at("c:1").isOpen).toBe(false);
     // Home again, once that was up for a while.
     const start = performance.now();
     w.fail("b", null);
     await untilIn(c, "b");
     expect(performance.now() - start).toBeGreaterThanOrEqual(HOME_AFTER);
-    expect(w.fakes.get("a:1")?.isOpen).toBe(false);
+    expect(w.at("a:1").isOpen).toBe(false);
     // And at once if there is no other.
     w.fail("b", new ClosedError());
     await untilIn(c, "a");
@@ -187,7 +190,7 @@ describe("the zone in use", () => {
 
   test("is waited for by calls while it changes", async () => {
     const w = world("a", "b");
-    const gate = holding(must(w.fakes.get("b:1")), (o) => o === Op.Ping);
+    const gate = holding(w.at("b:1"), (o) => o === Op.Ping);
     const c = await w.zones();
     w.fail("a", new ClosedError());
     expect(await failure(c.get("k"))).toBeInstanceOf(ClosedError);
@@ -257,12 +260,12 @@ describe("the zone in use", () => {
     w.fail("a", new ClosedError());
     await failure(c.ping());
     await untilIn(c, "b");
-    must(w.fakes.get("a:1")).fail = null;
+    w.at("a:1").fail = null;
     await Bun.sleep(HOME_AFTER * 2);
     await c.get("k");
     expect(c.zone).toBe("b");
     const start = performance.now();
-    must(w.fakes.get("a:2")).fail = null;
+    w.at("a:2").fail = null;
     await untilIn(c, "a");
     expect(performance.now() - start).toBeGreaterThanOrEqual(HOME_AFTER);
     c.close();
@@ -271,7 +274,8 @@ describe("the zone in use", () => {
   test("is home only after a while, too, if that was first heard of late", async () => {
     const w = world("a", "b");
     let found: string[] = [];
-    const zones = [looked("a", () => found), { name: "b", servers: ["b:1"] }];
+    const a = looked("a", async () => found, { removeAfter: NEVER });
+    const zones = [a, { name: "b", servers: ["b:1"] }];
     const failover = { ...often, homeAfterMs: 500 };
     const c = await w.cluster({ zones, failover });
     expect(c.zone).toBe("b");
@@ -285,7 +289,8 @@ describe("the zone in use", () => {
   test("is home again with half of its servers at new addresses", async () => {
     const w = world("a", "a", "a", "b");
     let found = ["a:1", "a:2", "a:3"];
-    const zones = [looked("a", () => found), { name: "b", servers: ["b:1"] }];
+    const a = looked("a", async () => found, { removeAfter: NEVER });
+    const zones = [a, { name: "b", servers: ["b:1"] }];
     const c = await w.cluster({ zones, failover: often });
     w.fail("a", new ClosedError());
     await failure(c.ping());
@@ -321,29 +326,29 @@ describe("the zone in use", () => {
     const w = world("a", "a", "a", "b", "b");
     const failover = { ...often, minUp: 2 };
     const c = await w.zones({ failover });
-    must(w.fakes.get("a:1")).fail = new ClosedError();
+    w.at("a:1").fail = new ClosedError();
     await failure(c.ping());
     expect(c.live()).toEqual(["a2", "a3"]);
     await c.get("k");
     expect(c.zone).toBe("a");
-    must(w.fakes.get("a:2")).fail = new ClosedError();
+    w.at("a:2").fail = new ClosedError();
     await failure(c.ping());
     await untilIn(c, "b");
-    must(w.fakes.get("b:1")).fail = new ClosedError();
+    w.at("b:1").fail = new ClosedError();
     await failure(c.ping());
     await until(() => c.nodeFor("k") === "");
     // The one that is left would get all there is.
     expect(await failure(c.get("k"))).toBeInstanceOf(NoZoneError);
     expect(await failure(c.del("k"))).toBeInstanceOf(NoZoneError);
     expect(await failure(c.batch([op.del("k")]))).toBeInstanceOf(NoZoneError);
-    must(w.fakes.get("a:2")).fail = null;
+    w.at("a:2").fail = null;
     await untilIn(c, "a");
     expect(await c.get("k")).toBeNull();
     c.close();
     // Nor is one of too few a cluster to start with.
-    must(w.fakes.get("a:1")).fail = null;
+    w.at("a:1").fail = null;
     w.fail("a", new ClosedError());
-    must(w.fakes.get("a:3")).fail = null;
+    w.at("a:3").fail = null;
     const servers = ["a:1", "a:2", "a:3"];
     expect(await failure(w.cluster({ servers, failover }))).toBeInstanceOf(
       ClosedError,
@@ -356,7 +361,7 @@ describe("the zone in use", () => {
     w.fail("b", new Error("b is down"));
     const c = await w.zones({ failover: often });
     expect(c.zone).toBe("c");
-    expect(w.fakes.get("b:1")?.isOpen).toBe(false);
+    expect(w.at("b:1").isOpen).toBe(false);
     w.fail("a", null);
     await untilIn(c, "a");
     c.close();
@@ -384,8 +389,8 @@ describe("the zone in use", () => {
     w.fail("a", new Error("a is down"));
     refuse(w, "a:1", null);
     refuse(w, "b:1", UNAUTHORIZED);
-    const third = must(w.fakes.get("c:1"));
-    third.who = { ...third.who, zone: "a" };
+    const third = w.at("c:1");
+    third.become({ zone: "a" });
     expect(await failure(w.zones())).toBe(UNAUTHORIZED);
     // But what `open` refuses to try is no better anywhere.
     const wrong = new RangeError("no such option");
@@ -411,20 +416,20 @@ describe("the zone in use", () => {
     const c = await w.zones({ home: "b", failover: often });
     w.fail("b", new ClosedError());
     await untilIn(c, "a");
-    const gate = holding(must(w.fakes.get("a:1")), (o) => o === Op.Get);
+    const gate = holding(w.at("a:1"), (o) => o === Op.Get);
     const late = c.get("k");
     w.fail("b", null);
     await until(() => c.zone === "b");
-    expect(w.fakes.get("a:1")?.isOpen).toBe(true);
+    expect(w.at("a:1").isOpen).toBe(true);
     gate.letGo();
     expect(await late).toBeNull();
-    await until(() => w.fakes.get("a:1")?.isOpen === false);
+    await until(() => w.at("a:1").isOpen === false);
     c.close();
   });
 
   test("is not waited for once the client is closed", async () => {
     const w = world("a", "b", "c");
-    const gate = holding(must(w.fakes.get("b:1")), (o) => o === Op.Ping);
+    const gate = holding(w.at("b:1"), (o) => o === Op.Ping);
     const c = await w.zones();
     w.fail("a", new ClosedError());
     await failure(c.get("k"));
@@ -446,36 +451,27 @@ describe("the zone in use", () => {
       // As where a process is frozen, or what a request began ends with it.
       const w = world("a", "b");
       const c = await w.zones();
-      const b = must(w.fakes.get("b:1"));
+      const b = w.at("b:1");
       const gate = holding(b, (o) => o === Op.Ping);
       w.fail("a", new ClosedError());
-      const { setTimeout: real, setInterval: repeat } = globalThis;
+      const { setInterval: repeat } = globalThis;
       const isWaited = by === "by one that waits";
-      const spies = [
-        spyOn(globalThis, "setTimeout").mockImplementation(((f: () => void) =>
-          real(f, NEVER)) as typeof setTimeout),
-        spyOn(globalThis, "setInterval").mockImplementation(((f: () => void) =>
-          repeat(f, isWaited ? 1 : NEVER)) as typeof setInterval),
-      ];
-      const later = performance.now() + 60_000;
-      const lateFrom = () =>
-        spies.push(
-          spyOn(performance, "now").mockImplementation(() => later) as never,
-        );
-      try {
-        await failure(c.get("k"));
-        await until(() => gate.held() === 1);
-        // Nobody will ever know what it says.
-        if (!isWaited) lateFrom();
-        const call = c.get("k");
-        if (isWaited) lateFrom();
-        await until(() => gate.held() === 2);
-        gate.letGo();
-        expect(await call).toBeNull();
-        expect(c.zone).toBe("b");
-      } finally {
-        for (const spy of spies) spy.mockRestore();
-      }
+      using _timers = timed(() => NEVER);
+      using _ticks = spyOn(globalThis, "setInterval").mockImplementation(((
+        f: () => void,
+      ) => repeat(f, isWaited ? 1 : NEVER)) as typeof setInterval);
+      let now = performance.now();
+      using _clock = spyOn(performance, "now").mockImplementation(() => now);
+      await failure(c.get("k"));
+      await until(() => gate.held() === 1);
+      // Nobody will ever know what it says.
+      if (!isWaited) now += 60_000;
+      const call = c.get("k");
+      if (isWaited) now += 60_000;
+      await until(() => gate.held() === 2);
+      gate.letGo();
+      expect(await call).toBeNull();
+      expect(c.zone).toBe("b");
       c.close();
     },
   );
@@ -484,34 +480,30 @@ describe("the zone in use", () => {
     // As where a process is frozen until the next request.
     const w = world("a", "b");
     const c = await w.zones();
-    const b = must(w.fakes.get("b:1"));
+    const b = w.at("b:1");
     const gate = holding(b, (o) => o === Op.Ping);
     w.fail("a", new ClosedError());
     const { setTimeout: real } = globalThis;
     const late: (() => void)[] = [];
     let now = performance.now();
-    const spies = [
-      spyOn(globalThis, "setTimeout").mockImplementation(((f: () => void) => {
-        late.push(f);
-        return real(f, NEVER);
-      }) as typeof setTimeout),
-      spyOn(performance, "now").mockImplementation(() => now) as never,
-    ];
-    try {
-      await failure(c.get("k"));
-      await until(() => gate.held() === 1);
-      now += 60_000;
-      const call = c.get("k");
-      await until(() => gate.held() === 2);
-      // The time that the first had is over, but not that of the second.
-      late[0]?.();
-      await Bun.sleep(1);
-      gate.letGo();
-      expect(await call).toBeNull();
-      expect(c.zone).toBe("b");
-    } finally {
-      for (const spy of spies) spy.mockRestore();
-    }
+    using _timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+      f: () => void,
+    ) => {
+      late.push(f);
+      return real(f, NEVER);
+    }) as typeof setTimeout);
+    using _clock = spyOn(performance, "now").mockImplementation(() => now);
+    await failure(c.get("k"));
+    await until(() => gate.held() === 1);
+    now += 60_000;
+    const call = c.get("k");
+    await until(() => gate.held() === 2);
+    // The time that the first had is over, but not that of the second.
+    late[0]?.();
+    await Bun.sleep(1);
+    gate.letGo();
+    expect(await call).toBeNull();
+    expect(c.zone).toBe("b");
     c.close();
   });
 
@@ -519,29 +511,25 @@ describe("the zone in use", () => {
     const w = world("a", "b");
     const retryMs = 60_000;
     const c = await w.zones({ failover: { failures: 1, retryMs } });
-    const b = must(w.fakes.get("b:1"));
+    const b = w.at("b:1");
     w.fail("a", new ClosedError());
     w.fail("b", new ClosedError());
     let now = performance.now();
-    const spy = spyOn(performance, "now").mockImplementation(() => now);
-    try {
-      await failure(c.get("k"));
-      expect(await failure(c.get("k"))).toBeInstanceOf(ClosedError);
-      w.fail("b", null);
-      const gate = holding(b, (o) => o === Op.Ping);
-      now += retryMs;
-      await failure(c.get("k"));
-      await until(() => gate.held() === 1);
-      // Long enough to take it for cut short, and not for the next round.
-      now += retryMs / 2;
-      await failure(c.get("k"));
-      await until(() => gate.held() === 2);
-      gate.letGo();
-      await until(() => c.zone === "b");
-      expect(await c.get("k")).toBeNull();
-    } finally {
-      spy.mockRestore();
-    }
+    using _clock = spyOn(performance, "now").mockImplementation(() => now);
+    await failure(c.get("k"));
+    expect(await failure(c.get("k"))).toBeInstanceOf(ClosedError);
+    w.fail("b", null);
+    const gate = holding(b, (o) => o === Op.Ping);
+    now += retryMs;
+    await failure(c.get("k"));
+    await until(() => gate.held() === 1);
+    // Long enough to take it for cut short, and not for the next round.
+    now += retryMs / 2;
+    await failure(c.get("k"));
+    await until(() => gate.held() === 2);
+    gate.letGo();
+    await until(() => c.zone === "b");
+    expect(await c.get("k")).toBeNull();
     c.close();
   });
 });
@@ -562,7 +550,6 @@ describe("the zones given", () => {
   });
 
   test("are those of their servers", async () => {
-    const error = spyOn(console, "error").mockImplementation(() => undefined);
     const w = world("a", "b");
     const zones = [{ name: "a", servers: ["b:1"] }];
     const misplaced = await failure(w.cluster({ zones }));
@@ -575,8 +562,8 @@ describe("the zones given", () => {
     // That of whoever is up first would be another for each client.
     await expect(w.cluster()).rejects.toBeInstanceOf(IdentityError);
     // Several take a log.
-    const b = must(w.fakes.get("b:1"));
-    b.who = { ...b.who, hasLog: false };
+    const b = w.at("b:1");
+    b.become({ hasLog: false });
     const away = await w.zones({ home: "b" });
     expect(away.zone).toBe("a");
     away.close();
@@ -584,8 +571,7 @@ describe("the zones given", () => {
     await expect(w.zones({ home: "b" })).rejects.toThrow(NO_LOG);
     const alone = await w.cluster({ servers: ["b:1"] });
     await alone.set("k", 1);
-    expect(error).toHaveBeenCalled();
-    error.mockRestore();
+    expect(logged).toHaveBeenCalled();
     alone.close();
   });
 
@@ -599,23 +585,22 @@ describe("the zones given", () => {
     expect(c.zone).toBe("a");
     expect(c.live()).toEqual(["a1"]);
     expect(await c.set("k", 1)).toBeUndefined();
-    const misplaced = must(w.fakes.get("b:1"));
-    misplaced.who = { ...misplaced.who, zone: "a" };
+    const misplaced = w.at("b:1");
+    misplaced.become({ zone: "a" });
     await until(() => c.live().length === 2);
     expect(logged).toHaveBeenCalledTimes(1);
     expect(logged.mock.calls[0]?.[0]).toMatch(NOT_IN_A);
     c.close();
     // But not without a log.
-    misplaced.who = { ...misplaced.who, zone: "b" };
+    misplaced.become({ zone: "b" });
     w.withoutLog();
     const one = w.cluster({ zones: zones.slice(0, 1) });
     await expect(one).rejects.toThrow(NOT_IN_A);
   });
 
   test("lose a server that is one of another zone by now, or has no log", async () => {
-    const error = spyOn(console, "error").mockImplementation(() => undefined);
     const w = world("a", "a", "b");
-    const second = must(w.fakes.get("a:2"));
+    const second = w.at("a:2");
     const was = second.who;
     const c = await w.zones({ failover: often });
     const key = keyOn(c, "a2");
@@ -624,7 +609,7 @@ describe("the zones given", () => {
       { ...was, hasLog: false },
     ]) {
       // Not even with what finds out: nobody would hear of it.
-      const { store } = must(w.fakes.get("a:1"));
+      const { store } = w.at("a:1");
       for (const set of [
         () => c.set(key, 1),
         () => c.batch([op.set(key, 1), op.set("k", 1)]),
@@ -643,8 +628,7 @@ describe("the zones given", () => {
       expect(c.nodeFor(key)).toBe("a2");
       expect(c.zone).toBe("a");
     }
-    expect(error).toHaveBeenCalledTimes(4);
-    error.mockRestore();
+    expect(logged).toHaveBeenCalledTimes(4);
     c.close();
   });
 
@@ -665,21 +649,15 @@ describe("the zones given", () => {
     const w = world("a", "b");
     const lookups: string[] = [];
     const found: Record<string, string[] | null> = { a: null, b: ["b:1"] };
-    const discover = (name: string) => ({
-      name,
-      discover: {
-        lookup: async () => {
-          lookups.push(name);
-          const addrs = found[name];
-          if (!addrs) throw new Error("no such name");
-          return addrs;
-        },
-        refreshMs: NEVER,
-        removeAfter: 1,
-        onError: () => undefined,
-      },
+    const zones = ["a", "b"].map((name) => {
+      const lookup = async () => {
+        lookups.push(name);
+        const addrs = found[name];
+        if (!addrs) throw new Error("no such name");
+        return addrs;
+      };
+      return looked(name, lookup, { refreshMs: NEVER });
     });
-    const zones = [discover("a"), discover("b")];
     const c = await w.cluster({ zones, failover: often });
     expect(c.zone).toBe("b");
     found.a = ["a:1"];
@@ -697,20 +675,13 @@ describe("the zones given", () => {
     let found: string[] | null = ["b:1"];
     let lookups = 0;
     const errors: unknown[] = [];
-    const discover = {
-      lookup: async () => {
-        lookups++;
-        if (found === null) throw new Error("no such name");
-        return found;
-      },
-      refreshMs: 1,
-      removeAfter: 1,
-      onError: (e: unknown) => errors.push(e),
+    const lookup = async () => {
+      lookups++;
+      if (found === null) throw new Error("no such name");
+      return found;
     };
-    const zones: ClusterZone[] = [
-      { name: "a", servers: ["a:1"] },
-      { name: "b", discover },
-    ];
+    const b = looked("b", lookup, { onError: (e) => errors.push(e) });
+    const zones = [{ name: "a", servers: ["a:1"] }, b];
     w.fail("a", new ClosedError());
     const c = await w.cluster({ zones, failover: often });
     expect(c.live()).toEqual(["b1"]);
@@ -720,12 +691,8 @@ describe("the zones given", () => {
     await untilIn(c, "a");
     // It is not where it was at first, and that this is not known is told.
     found = null;
-    discover.refreshMs = NEVER;
-    const { setTimeout: real } = globalThis;
-    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
-      f: () => void,
-      ms: number,
-    ) => real(f, ms === NEVER ? ms : Math.min(ms, 20))) as typeof setTimeout);
+    b.discover.refreshMs = NEVER;
+    using _ = timed((ms) => (ms === NEVER ? ms : Math.min(ms, 20)));
     w.opened.length = 0;
     w.fail("a", new ClosedError());
     await untilIn(c, "b");
@@ -734,29 +701,22 @@ describe("the zones given", () => {
     // Asked again soon, and not only when it would have been.
     const before = lookups;
     await until(() => lookups > before);
-    timers.mockRestore();
     c.close();
   });
 
   test("are waited for if DNS has the servers of one gone", async () => {
     // No call has failed by then, not even one just as they go.
     const w = world("a", "b");
-    const gone = must(w.fakes.get("a:1"));
+    const gone = w.at("a:1");
     let got: Promise<unknown> | null = null;
     gone.close = () =>
       queueMicrotask(() => {
         got = c.get("k");
       });
-    const gate = holding(must(w.fakes.get("b:1")), (o) => o === Op.Ping);
+    const gate = holding(w.at("b:1"), (o) => o === Op.Ping);
     let found = ["a:1"];
-    const discover = {
-      lookup: async () => found,
-      refreshMs: 1,
-      removeAfter: 1,
-      onError: () => undefined,
-    };
-    const zones: ClusterZone[] = [
-      { name: "a", discover },
+    const zones = [
+      looked("a", async () => found),
       { name: "b", servers: ["b:1"] },
     ];
     const c = await w.cluster({ zones, failover: often });
@@ -771,20 +731,15 @@ describe("the zones given", () => {
   test("do not wait for a server that joins and says nothing", async () => {
     const w = world("a", "a");
     const found = ["a:1", "a:2"];
-    const discover = {
-      lookup: async () => found,
-      refreshMs: 1,
-      removeAfter: 1,
-      onError: () => undefined,
-    };
+    const { discover } = looked("a", async () => found);
     const c = await w.cluster({ discover });
     const gate = holding(w.add("a:3"), () => true);
     found.push("a:3");
     await until(() => gate.held() > 0);
     // One goes by another name now: its keys are sent on once that is seen to.
     const key = keyOn(c, "a2");
-    const moved = must(w.fakes.get("a:2"));
-    moved.who = { ...moved.who, name: "new" };
+    const moved = w.at("a:2");
+    moved.become({ name: "new" });
     const t0 = performance.now();
     expect(await c.get(key)).toBeNull();
     expect(performance.now() - t0).toBeLessThan(500);
@@ -798,15 +753,9 @@ describe("the zones given", () => {
       new Promise<string[]>((resolve) => {
         find = resolve;
       });
-    const discover = {
-      lookup,
-      refreshMs: NEVER,
-      removeAfter: 1,
-      onError: () => undefined,
-    };
-    const zones: ClusterZone[] = [
+    const zones = [
       { name: "a", servers: ["a:1"] },
-      { name: "b", discover },
+      looked("b", lookup, { refreshMs: NEVER }),
     ];
     const c = await w.cluster({ zones });
     w.fail("a", new ClosedError());
@@ -821,18 +770,13 @@ describe("the zones given", () => {
   test("are not looked up any more once the client is closed", async () => {
     const w = world("a");
     let signal: AbortSignal | undefined;
-    const discover = {
-      lookup: (s?: AbortSignal) => {
-        signal = s;
-        return Promise.withResolvers<never>().promise;
-      },
-      refreshMs: NEVER,
-      removeAfter: 1,
-      onError: () => undefined,
+    const lookup = (s?: AbortSignal) => {
+      signal = s;
+      return Promise.withResolvers<never>().promise;
     };
-    const zones: ClusterZone[] = [
+    const zones = [
       { name: "a", servers: ["a:1"] },
-      { name: "b", discover },
+      looked("b", lookup, { refreshMs: NEVER }),
     ];
     const c = await w.cluster({ zones });
     w.fail("a", new ClosedError());
@@ -848,14 +792,8 @@ describe("the zones given", () => {
     // The answer of a lookup is still being looked at when the zone is left.
     const w = world("a", "b");
     const found = ["a:1"];
-    const discover = {
-      lookup: async () => found,
-      refreshMs: 1,
-      removeAfter: 1,
-      onError: () => undefined,
-    };
-    const zones: ClusterZone[] = [
-      { name: "a", discover },
+    const zones = [
+      looked("a", async () => found),
       { name: "b", servers: ["b:1"] },
     ];
     const c = await w.cluster({ zones, home: "b", failover: often });
@@ -877,7 +815,7 @@ describe("the zones given", () => {
 describe("who the servers are", () => {
   test("a late server joins when it answers", async () => {
     const w = world("a", "a");
-    const gate = holding(must(w.fakes.get("a:2")), () => true);
+    const gate = holding(w.at("a:2"), () => true);
     const c = await w.cluster();
     // It waited, but not for good.
     expect(c.live()).toEqual(["a1"]);
@@ -901,33 +839,25 @@ describe("who the servers are", () => {
   test("is asked with the next request if no timer runs", async () => {
     const w = world("a", "a");
     const c = await w.cluster({ failover: { failures: 1, retryMs: 100 } });
-    const second = must(w.fakes.get("a:2"));
+    const second = w.at("a:2");
     const key = keyOn(c, "a2");
     second.fail = new ClosedError();
     // As where a process is frozen between two requests.
-    const { setTimeout: real } = globalThis;
-    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
-      f: () => void,
-      ms: number,
-    ) => real(f, ms === 0 ? 0 : NEVER)) as typeof setTimeout);
-    try {
-      await failure(c.get(key));
-      expect(c.live()).toEqual(["a1"]);
-      second.fail = null;
-      await Bun.sleep(120);
-      expect(c.live()).toEqual(["a1"]);
-      await c.get(key);
-      await until(() => c.live().length === 2);
-    } finally {
-      timers.mockRestore();
-    }
+    using _ = timed((ms) => (ms === 0 ? 0 : NEVER));
+    await failure(c.get(key));
+    expect(c.live()).toEqual(["a1"]);
+    second.fail = null;
+    await Bun.sleep(120);
+    expect(c.live()).toEqual(["a1"]);
+    await c.get(key);
+    await until(() => c.live().length === 2);
     c.close();
   });
 
   test("there is a moment between two pings, however long one takes", async () => {
     const w = world("a", "a");
     const c = await w.cluster({ failover: quick });
-    const second = must(w.fakes.get("a:2"));
+    const second = w.at("a:2");
     second.fail = new ClosedError();
     // Without it there is always one under way, and Node does not exit.
     const gaps: number[] = [];
@@ -947,64 +877,55 @@ describe("who the servers are", () => {
   test("silence is an error in the end, and a failure after it is not", async () => {
     const w = new World();
     const gate = holding(w.add("a:1", "a1"), () => true);
-    const { setTimeout: real } = globalThis;
-    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
-      f: () => void,
-      ms: number,
-    ) => real(f, Math.min(ms, 20))) as typeof setTimeout);
-    try {
-      const err = await failure(w.cluster());
-      expect((err as Error).message).toMatch(NO_ANSWER);
-      expect((err as { code?: string }).code).toBe("ETIMEDOUT");
-      // Nor is one enough if it takes two.
-      w.add("a:2", "a2");
-      const two = w.cluster({ failover: { minUp: 2 } });
-      expect(await failure(two)).toBeInstanceOf(NoZoneError);
-    } finally {
-      timers.mockRestore();
-    }
-    must(w.fakes.get("a:1")).fail = new ClosedError();
+    using _ = timed((ms) => Math.min(ms, 20));
+    const err = await failure(w.cluster());
+    expect((err as Error).message).toMatch(NO_ANSWER);
+    expect((err as { code?: string }).code).toBe("ETIMEDOUT");
+    // Nor is one enough if it takes two.
+    w.add("a:2", "a2");
+    const two = w.cluster({ failover: { minUp: 2 } });
+    expect(await failure(two)).toBeInstanceOf(NoZoneError);
+    w.at("a:1").fail = new ClosedError();
     gate.letGo();
     await Bun.sleep(0);
   });
 
   test("one that has another name by now is that one", async () => {
     const w = world("a", "a");
-    const moving = must(w.fakes.get("a:1"));
+    const moving = w.at("a:1");
     const c = await w.cluster();
     const key = keyOn(c, "a1");
-    moving.who = { ...moving.who, name: "a3" };
+    moving.become({ name: "a3" });
     await c.set(key, 1);
     expect(c.live()).toEqual(["a3", "a2"]);
     expect(await c.get(key)).toBe(1);
     // A ping finds that out as well.
-    moving.who = { ...moving.who, name: "a4" };
+    moving.become({ name: "a4" });
     await c.ping();
     expect(c.live()).toEqual(["a4", "a2"]);
     c.close();
   });
 
   test("two servers of one name are refused until there is one", async () => {
-    const error = spyOn(console, "error").mockImplementation(() => undefined);
     const w = new World();
     w.add("a:1", "n", "1");
     const second = w.add("a:2", "n", "2");
     await expect(w.cluster()).rejects.toThrow(NAMED);
-    expect(error).toHaveBeenCalledTimes(1);
+    expect(logged).toHaveBeenCalledTimes(1);
     w.add("a:3", "m");
     const c = await w.cluster({ failover: quick });
-    expect(error.mock.calls[1]?.[0]).toContain("a:1 and a:2");
+    expect(logged.mock.calls[1]?.[0]).toContain("a:1 and a:2");
     expect(c.live()).toEqual(["m"]);
     await c.set("k", 1);
     expect(await c.get("k")).toBe(1);
-    second.who = { ...second.who, name: "o" };
+    second.become({ name: "o" });
     await until(() => c.live().length === 3);
     // Said once, however often it was seen.
-    expect(error).toHaveBeenCalledTimes(2);
+    expect(logged).toHaveBeenCalledTimes(2);
     c.close();
     // None is left if they become one name later.
     const both = await w.cluster({ servers: ["a:1", "a:2"], failover: quick });
-    second.who = { ...second.who, name: "n" };
+    second.become({ name: "n" });
     await both.ping();
     for (const call of [
       both.incr("k"),
@@ -1016,7 +937,6 @@ describe("who the servers are", () => {
     }
     expect(both.nodeFor("k")).toBe("");
     both.close();
-    error.mockRestore();
   });
 
   test("one server at two addresses is used at one", async () => {
@@ -1102,7 +1022,7 @@ describe("who the servers are", () => {
     expect(c.live()).toEqual(["n1", "n2"]);
     await c.set(keyOn(c, "n1"), 1);
     expect(c.live()).toEqual(["n2"]);
-    other.who = { ...other.who, name: "n1" };
+    other.become({ name: "n1" });
     await c.ping();
     expect(c.live().length).toBe(2);
     const key = keyOn(c, "n1");
@@ -1111,19 +1031,19 @@ describe("who the servers are", () => {
       () => c.set(key, 1),
       () => c.batch([op.set(key, 1), op.get(keyOn(c, "n2"))]),
     ]) {
-      other.who = { ...other.who, name: "x" };
+      other.become({ name: "x" });
       // biome-ignore lint/performance/noAwaitInLoops: one after the other
       await set();
       expect(c.live()).toEqual(["n2"]);
       expect(await c.get(key)).toBe(1);
       expect(await failure(c.ping())).toBeInstanceOf(MovedError);
-      other.who = { ...other.who, name: "n1" };
+      other.become({ name: "n1" });
       await c.ping();
     }
     c.close();
     // Without a policy nothing takes them.
     const stays = await w.cluster({ zones, failover: null });
-    other.who = { ...other.who, name: "x" };
+    other.become({ name: "x" });
     expect(await failure(stays.get(key))).toBeInstanceOf(MovedError);
     expect(await failure(stays.ping())).toBeInstanceOf(MovedError);
     const batch = stays.batch([op.get(key)]);
@@ -1161,7 +1081,7 @@ describe("who the servers are", () => {
     c.close();
     // Where there was a connection to make, it has said who it is.
     w.dress = (addr, t) => {
-      if (addr === "a:1") t.identity = must(w.fakes.get("a:2")).who;
+      if (addr === "a:1") t.identity = w.at("a:2").who;
       return t;
     };
     const d = await w.cluster({ zones });
@@ -1226,7 +1146,7 @@ describe("who the servers are", () => {
       refuse(w, "a:1", null);
       await until(() => c.live().length === 3);
       await c.set(keyOn(c, "a1"), 1);
-      expect(must(w.fakes.get("a:1")).store.size).toBe(1);
+      expect(w.at("a:1").store.size).toBe(1);
       expect(logged).not.toHaveBeenCalled();
       c.close();
     }
@@ -1246,8 +1166,8 @@ describe("who the servers are", () => {
     const zones = [{ name: "a", servers: named }];
     expect(await wrong({ zones })).toBe(UNAUTHORIZED);
     // Nor may the others miss what is changed: not if only one has no log.
-    const last = must(w.fakes.get("a:3"));
-    last.who = { ...last.who, hasLog: false };
+    const last = w.at("a:3");
+    last.become({ hasLog: false });
     expect(await wrong()).toBe(UNAUTHORIZED);
     w.withoutLog();
     expect(await wrong()).toBe(UNAUTHORIZED);
@@ -1260,7 +1180,7 @@ describe("who the servers are", () => {
   test("one that refuses the client later is told of, too", async () => {
     const w = world("a", "a");
     const c = await w.cluster({ failover: quick });
-    const first = must(w.fakes.get("a:1"));
+    const first = w.at("a:1");
     first.fail = UNAUTHORIZED;
     await failure(c.get(keyOn(c, "a1")));
     expect(c.live()).toEqual(["a2"]);
@@ -1310,7 +1230,7 @@ describe("batches over servers that move", () => {
     const keys = Array.from({ length: 40 }, (_, i) => `k${i}`).filter(
       (k) => c.nodeFor(k) === "n1",
     );
-    one.who = { ...one.who, name: "n3" };
+    one.become({ name: "n3" });
     await c.batch(keys.map((k, i) => op.set(k, i)));
     expect(c.live()).toEqual(["n3", "n2"]);
     expect(await c.batch(keys.map((k) => op.get<number>(k)))).toEqual(
@@ -1323,17 +1243,15 @@ describe("batches over servers that move", () => {
     const w = new World();
     const one = w.add("a:1", "n1");
     const c = await w.cluster();
-    one.who = { ...one.who, name: "n2" };
+    one.become({ name: "n2" });
     expect(await c.batch([op.set("k", 1), op.get("k")])).toEqual([
       undefined,
       1,
     ]);
     // In another zone, it is no server of this one.
-    const error = spyOn(console, "error").mockImplementation(() => undefined);
-    one.who = { ...one.who, zone: "b" };
+    one.become({ zone: "b" });
     expect(await failure(c.batch([op.get("k")]))).toBeInstanceOf(IdentityError);
     expect(await failure(c.batch([op.get("k")]))).toBeInstanceOf(IdentityError);
-    error.mockRestore();
     c.close();
   });
 
@@ -1355,7 +1273,7 @@ describe("batches over servers that move", () => {
     const all = Array.from({ length: 100 }, (_, i) => `k${i}`);
     const keys = all.filter((k) => c.nodeFor(k) === "n2");
     // Until it answers no longer at its old address, that is asked each time.
-    two.who = { ...two.who, name: "n1", instance: "1" };
+    two.become({ name: "n1", instance: "1" });
     await Promise.allSettled(keys.map((k) => c.get(k)));
     expect(asked).toBeGreaterThan(0);
     expect(asked).toBeLessThan(5);
@@ -1376,7 +1294,7 @@ describe("batches over servers that move", () => {
     const all = Array.from({ length: 400 }, (_, i) => `k${i}`);
     const keys = all.filter((k) => c.nodeFor(k) === "n1");
     const move = async (name: string) => {
-      one.who = { ...one.who, name, instance: name };
+      one.become({ name, instance: name });
       one.counters.clear();
       two.counters.clear();
     };
@@ -1403,7 +1321,6 @@ describe("batches over servers that move", () => {
 
   test("lose what has no server left", async () => {
     // The one there is of another zone by now, and with that this one is down.
-    const error = spyOn(console, "error").mockImplementation(() => undefined);
     const w = new World();
     w.add("a:1", "n1");
     const two = w.add("a:2", "n2");
@@ -1413,14 +1330,13 @@ describe("batches over servers that move", () => {
     await c.batch(keys.map((k, i) => op.set(k, i)));
     const isLost = keys.map((k) => c.nodeFor(k) === "n2");
     expect(new Set(isLost).size).toBe(2);
-    two.who = { ...two.who, zone: "b" };
+    two.become({ zone: "b" });
     const gets = keys.map((k) => op.get<number>(k));
     const got = await c.batch(gets);
     expect(got.map((g) => g instanceof IdentityError)).toEqual(isLost);
     expect(got.every((g, i) => isLost[i] || g === i)).toBe(true);
     // Now there is nobody for any of them.
     expect(await failure(c.batch(gets))).toBeInstanceOf(IdentityError);
-    error.mockRestore();
     c.close();
   });
 
@@ -1573,6 +1489,22 @@ function lehmer(seed: number): () => number {
   };
 }
 
+/** Each op in a batch, and alone. */
+const asked: [
+  (key: string, n: number) => BatchOp,
+  (c: Client, key: string, n: number) => Promise<unknown>,
+][] = [
+  [op.set, (c, key, n) => c.set(key, n)],
+  [op.del, (c, key) => c.del(key)],
+  [op.add, (c, key, n) => c.add(key, n)],
+  [op.incr, (c, key, n) => c.incr(key, n)],
+  [op.getdel, (c, key) => c.getdel(key)],
+  [(key) => op.expire(key, 1e9), (c, key) => c.expire(key, 1e9)],
+  [op.persist, (c, key) => c.persist(key)],
+  [op.ttl, (c, key) => c.ttl(key)],
+  [op.get, (c, key) => c.get(key)],
+];
+
 /** What `c` answers to `step`, one op alone or several in a batch. */
 async function ask(
   c: Client,
@@ -1580,53 +1512,16 @@ async function ask(
   step: readonly [number, number, number][],
 ): Promise<unknown[]> {
   const ops = step.map(([kind, k, n]) => {
+    const [batched, alone] = must(asked[kind]);
     const key = `${prefix}:${k}`;
-    switch (kind) {
-      case 0:
-        return op.set(key, n);
-      case 1:
-        return op.del(key);
-      case 2:
-        return op.add(key, n);
-      case 3:
-        return op.incr(key, n);
-      case 4:
-        return op.getdel(key);
-      case 5:
-        return op.expire(key, 1e9);
-      case 6:
-        return op.persist(key);
-      case 7:
-        return op.ttl(key);
-      default:
-        return op.get(key);
-    }
+    return { batched: () => batched(key, n), alone: () => alone(c, key, n) };
   });
-  const [first] = step;
-  if (step.length > 1 || first === undefined) return round(await c.batch(ops));
-  const [kind, k, n] = first;
-  const key = `${prefix}:${k}`;
-  switch (kind) {
-    case 0:
-      await c.set(key, n);
-      return [undefined];
-    case 1:
-      return [await c.del(key)];
-    case 2:
-      return [await c.add(key, n)];
-    case 3:
-      return [await c.incr(key, n)];
-    case 4:
-      return [await c.getdel(key)];
-    case 5:
-      return [await c.expire(key, 1e9)];
-    case 6:
-      return [await c.persist(key)];
-    case 7:
-      return round([await c.ttl(key)]);
-    default:
-      return [await c.get(key)];
-  }
+  const [first] = ops;
+  return round(
+    ops.length === 1 && first !== undefined
+      ? [await first.alone()]
+      : await c.batch(ops.map((o) => o.batched())),
+  );
 }
 
 /** A TTL that runs is not the same twice. */
