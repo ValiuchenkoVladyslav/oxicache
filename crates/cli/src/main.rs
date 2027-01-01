@@ -43,10 +43,7 @@ struct Args {
 #[derive(Subcommand)]
 enum Cmd {
     /// Fetch one or more keys.
-    Get {
-        #[arg(required = true)]
-        keys: Vec<String>,
-    },
+    Get(Keys),
     /// Store key/value pairs given as alternating arguments.
     Set {
         /// Expire the entries after this long: `500ms`, `30s`, `15m`, `2h`,
@@ -76,15 +73,9 @@ enum Cmd {
         kv: Vec<String>,
     },
     /// Delete one or more keys.
-    Del {
-        #[arg(required = true)]
-        keys: Vec<String>,
-    },
+    Del(Keys),
     /// Delete one or more keys and print the values they held.
-    Getdel {
-        #[arg(required = true)]
-        keys: Vec<String>,
-    },
+    Getdel(Keys),
     /// Give one or more keys a TTL, keeping their values (memcached's
     /// `touch`).
     Expire {
@@ -95,15 +86,9 @@ enum Cmd {
         keys: Vec<String>,
     },
     /// Take the TTL off one or more keys, keeping their values.
-    Persist {
-        #[arg(required = true)]
-        keys: Vec<String>,
-    },
+    Persist(Keys),
     /// Print how long one or more keys have left.
-    Ttl {
-        #[arg(required = true)]
-        keys: Vec<String>,
-    },
+    Ttl(Keys),
     /// Add to the integers one or more keys hold, 0 for a missing one, and
     /// print the sums. Not for what `set` here stored: those are strings.
     Incr {
@@ -151,6 +136,12 @@ enum Cmd {
         #[arg(long)]
         raw: bool,
     },
+}
+
+#[derive(clap::Args)]
+struct Keys {
+    #[arg(required = true)]
+    keys: Vec<String>,
 }
 
 fn at_least_one() -> RangedU64ValueParser<usize> {
@@ -232,13 +223,12 @@ fn for_terminal(text: &str) -> String {
 /// The answers are printed either way: those of a `getdel` are held nowhere else
 /// any more.
 fn report<K: Display, T>(
-    keys: impl IntoIterator<Item = K>,
-    answers: Vec<oxicache_client::Result<T>>,
+    answers: impl IntoIterator<Item = (K, oxicache_client::Result<T>)>,
     all: usize,
     show: impl Fn(T) -> String,
 ) -> Result<()> {
     let (mut out, mut failed) = (String::new(), 0);
-    for (k, answer) in keys.into_iter().zip(answers) {
+    for (k, answer) in answers {
         match answer {
             Ok(v) => out.push_str(&format!("{k}: {}\n", show(v))),
             Err(e) => {
@@ -310,14 +300,14 @@ fn parse_ratio(s: &str) -> std::result::Result<f64, String> {
 /// Runs `one` for a single item, or puts every one in a batch with `add`:
 /// one round trip either way. An error of a single item, or of the batch as
 /// a whole, is the command's; items of a batch can fail one by one.
-async fn each<I, T: Reply>(
-    client: &Cluster,
-    items: &[I],
-    one: impl AsyncFnOnce(&I) -> oxicache_client::Result<T>,
-    add: impl Fn(&mut Batch, &I) -> oxicache_client::Result<Slot<T>>,
+async fn each<'a, I, T: Reply, F: IntoFuture<Output = oxicache_client::Result<T>>>(
+    client: &'a Cluster,
+    items: &'a [I],
+    one: impl FnOnce(&'a Cluster, &'a I) -> F,
+    add: impl Fn(&mut Batch, &'a I) -> oxicache_client::Result<Slot<T>>,
 ) -> oxicache_client::Result<Vec<oxicache_client::Result<T>>> {
     if let [item] = items {
-        return Ok(vec![Ok(one(item).await?)]);
+        return Ok(vec![Ok(one(client, item).await?)]);
     }
     let mut b = Batch::new();
     let slots = items
@@ -330,15 +320,15 @@ async fn each<I, T: Reply>(
 
 /// Runs a command on `keys`, as [`each`] does, and prints what `show` makes of
 /// each one's answer.
-async fn on_keys<T: Reply>(
-    client: &Cluster,
-    keys: &[String],
-    one: impl AsyncFnOnce(&String) -> oxicache_client::Result<T>,
-    add: impl Fn(&mut Batch, &String) -> Slot<T>,
+async fn on_keys<'a, T: Reply, F: IntoFuture<Output = oxicache_client::Result<T>>>(
+    client: &'a Cluster,
+    keys: &'a [String],
+    one: impl FnOnce(&'a Cluster, &'a String) -> F,
+    add: impl Fn(&mut Batch, &'a String) -> Slot<T>,
     show: impl Fn(T) -> String,
 ) -> Result<()> {
     let answers = each(client, keys, one, |b, k| Ok(add(b, k))).await?;
-    report(keys, answers, keys.len(), show)
+    report(keys.iter().zip(answers), keys.len(), show)
 }
 
 #[tokio::main]
@@ -397,25 +387,11 @@ async fn run() -> Result<()> {
     let connected = connect_any(&addrs, &tcp).await;
     let (addr, client) = connected.map_err(|e| format!("{}: {e}", args.addr))?;
     match args.cmd {
-        Cmd::Get { keys } => {
-            on_keys(
-                &client,
-                &keys,
-                async |k| client.get(k).await,
-                |b, k| b.get(k),
-                show_value,
-            )
-            .await?;
+        Cmd::Get(Keys { keys }) => {
+            on_keys(&client, &keys, Cluster::get, Batch::get, show_value).await
         }
-        Cmd::Getdel { keys } => {
-            on_keys(
-                &client,
-                &keys,
-                async |k| client.getdel(k).await,
-                |b, k| b.getdel(k),
-                show_value,
-            )
-            .await?;
+        Cmd::Getdel(Keys { keys }) => {
+            on_keys(&client, &keys, Cluster::getdel, Batch::getdel, show_value).await
         }
         Cmd::Set { ttl, early, kv } => {
             // Values are stored as MessagePack strings.
@@ -425,9 +401,9 @@ async fn run() -> Result<()> {
             let set = each(
                 &client,
                 pairs,
-                async |[k, v]| match ttl {
-                    Some(ttl) => client.set(k, v).ex(ttl).early(early).await,
-                    None => client.set(k, v).await,
+                async |c, [k, v]| match ttl {
+                    Some(ttl) => c.set(k, v).ex(ttl).early(early).await,
+                    None => c.set(k, v).await,
                 },
                 |b, [k, v]| match ttl {
                     Some(ttl) => b.set_ex_early(k, v, ttl, early),
@@ -439,9 +415,9 @@ async fn run() -> Result<()> {
             if stored > 0 {
                 say(&format!("OK ({stored} entries)\n"))?;
             }
-            let failed = pairs.iter().zip(set).filter(|(_, r)| r.is_err());
-            let (keys, errors): (Vec<_>, Vec<_>) = failed.map(|([k, _], r)| (k, r)).unzip();
-            report(keys, errors, pairs.len(), |()| String::new())?;
+            let keys = pairs.iter().map(|[k, _]| k);
+            let failed = keys.zip(set).filter(|(_, r)| r.is_err());
+            report(failed, pairs.len(), |()| String::new())
         }
         Cmd::Add { ttl, early, kv } => {
             // Values are stored as MessagePack strings, as for `set`.
@@ -450,8 +426,8 @@ async fn run() -> Result<()> {
             let stored = each(
                 &client,
                 pairs,
-                async |[k, v]| {
-                    let add = client.set(k, v).if_absent();
+                async |c, [k, v]| {
+                    let add = c.set(k, v).if_absent();
                     match ttl {
                         Some(ttl) => add.ex(ttl).early(early).await,
                         None => add.await,
@@ -464,59 +440,53 @@ async fn run() -> Result<()> {
             )
             .await?;
             let keys = pairs.iter().map(|[k, _]| k);
-            report(keys, stored, pairs.len(), show_flag("stored", "exists"))?;
+            report(keys.zip(stored), pairs.len(), show_flag("stored", "exists"))
         }
-        Cmd::Del { keys } => {
+        Cmd::Del(Keys { keys }) => {
             on_keys(
                 &client,
                 &keys,
-                async |k| client.del(k).await,
-                |b, k| b.del(k),
+                Cluster::del,
+                Batch::del,
                 show_flag("deleted", "(nil)"),
             )
-            .await?;
+            .await
         }
         Cmd::Expire { ttl, keys } => {
             on_keys(
                 &client,
                 &keys,
-                async |k| client.expire(k, ttl).await,
+                |c, k| c.expire(k, ttl),
                 |b, k| b.expire(k, ttl),
                 show_flag("updated", "(nil)"),
             )
-            .await?;
+            .await
         }
-        Cmd::Persist { keys } => {
+        Cmd::Persist(Keys { keys }) => {
             on_keys(
                 &client,
                 &keys,
-                async |k| client.persist(k).await,
-                |b, k| b.persist(k),
+                Cluster::persist,
+                Batch::persist,
                 show_flag("persisted", "(nil)"),
             )
-            .await?;
+            .await
         }
-        Cmd::Ttl { keys } => {
-            on_keys(
-                &client,
-                &keys,
-                async |k| client.ttl(k).await,
-                |b, k| b.ttl(k),
-                |l| match l {
-                    Some(Expiry::In(d)) => format!("{}ms", d.as_millis()),
-                    Some(Expiry::Never) => "no expiry".into(),
-                    None => "(nil)".into(),
-                },
-            )
-            .await?;
+        Cmd::Ttl(Keys { keys }) => {
+            on_keys(&client, &keys, Cluster::ttl, Batch::ttl, |l| match l {
+                Some(Expiry::In(d)) => format!("{}ms", d.as_millis()),
+                Some(Expiry::Never) => "no expiry".into(),
+                None => "(nil)".into(),
+            })
+            .await
         }
         Cmd::Incr { by, ttl, keys } => {
             on_keys(
                 &client,
                 &keys,
-                async |k| match ttl {
-                    Some(ttl) => client.incr(k, by).ex(ttl).await,
-                    None => client.incr(k, by).await,
+                async |c, k| match ttl {
+                    Some(ttl) => c.incr(k, by).ex(ttl).await,
+                    None => c.incr(k, by).await,
                 },
                 |b, k| match ttl {
                     Some(ttl) => b.incr_ex(k, by, ttl),
@@ -524,15 +494,15 @@ async fn run() -> Result<()> {
                 },
                 |n| n.to_string(),
             )
-            .await?;
+            .await
         }
         Cmd::Decr { by, ttl, keys } => {
             on_keys(
                 &client,
                 &keys,
-                async |k| match ttl {
-                    Some(ttl) => client.decr(k, by).ex(ttl).await,
-                    None => client.decr(k, by).await,
+                async |c, k| match ttl {
+                    Some(ttl) => c.decr(k, by).ex(ttl).await,
+                    None => c.decr(k, by).await,
                 },
                 |b, k| match ttl {
                     Some(ttl) => b.decr_ex(k, by, ttl),
@@ -540,15 +510,14 @@ async fn run() -> Result<()> {
                 },
                 |n| n.to_string(),
             )
-            .await?;
+            .await
         }
         Cmd::Bench(opts) => {
             drop(client);
-            bench(addr, &tcp, opts).await?;
+            bench(addr, &tcp, opts).await
         }
         Cmd::Stats { .. } | Cmd::Hot { .. } => unreachable!("answered before connecting"),
     }
-    Ok(())
 }
 
 /// TLS for a server at `host` (from a `host:port`) when `ca` is given.
@@ -586,7 +555,7 @@ async fn report_at(path: &str, addr: &str, ca: Option<&Path>, token: &str) -> Re
         "GET {path} HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {token}\r\n\
          connection: close\r\n\r\n"
     );
-    let (status, body) = match tls {
+    let body = match tls {
         Some(tls) => {
             let conn = tokio_rustls::TlsConnector::from(tls.config)
                 .connect(tls.server_name.expect("set by tls_for"), tcp)
@@ -594,14 +563,8 @@ async fn report_at(path: &str, addr: &str, ca: Option<&Path>, token: &str) -> Re
             http_get(conn, &req).await
         }
         None => http_get(tcp, &req).await,
-    }
-    .map_err(|e| format!("{path}: {e}"))?;
-    let body = String::from_utf8(body).map_err(|_| format!("{path}: the body is not UTF-8"))?;
-    match status {
-        200 => Ok(body),
-        // Every error the server sends carries its reason as the body.
-        _ => Err(format!("{path}: HTTP {status}: {}", body.trim()).into()),
-    }
+    };
+    body.map_err(|e| format!("{path}: {e}").into())
 }
 
 /// Read some more of a response that is not all there yet.
@@ -615,12 +578,9 @@ async fn read_more(s: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) -> Resul
     Ok(())
 }
 
-/// Send `req` and read one response: its status and `content-length` body
-/// (the server frames every response that way).
-async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
-    mut s: S,
-    req: &str,
-) -> Result<(u16, Vec<u8>)> {
+/// Send `req` and read one response: its `content-length` body (the server
+/// frames every response that way), or an error for a status other than 200.
+async fn http_get(mut s: impl AsyncRead + AsyncWrite + Unpin, req: &str) -> Result<String> {
     s.write_all(req.as_bytes()).await?;
     s.flush().await?;
     let mut buf = Vec::with_capacity(4 << 10);
@@ -635,22 +595,21 @@ async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
     let len: usize = head
         .lines()
         .skip(1)
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case("content-length")
-                .then(|| v.trim())
-        })
-        .and_then(|v| v.parse().ok())
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse().ok())
         .ok_or("response without a content-length")?;
     let end = start.checked_add(len).ok_or("response too large")?;
     while buf.len() < end {
         read_more(&mut s, &mut buf).await?;
     }
-    let status = status.ok_or("bad status line")?;
-    buf.truncate(end);
-    buf.drain(..start);
-    Ok((status, buf))
+    let status: u16 = status.ok_or("bad status line")?;
+    let body = std::str::from_utf8(&buf[start..end]).map_err(|_| "the body is not UTF-8")?;
+    match status {
+        200 => Ok(body.to_string()),
+        // Every error the server sends carries its reason as the body.
+        _ => Err(format!("HTTP {status}: {}", body.trim()).into()),
+    }
 }
 
 /// The `/hotkeys` report with its columns lined up; the server's first line,
