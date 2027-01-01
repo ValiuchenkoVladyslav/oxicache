@@ -1150,7 +1150,7 @@ impl Cache {
     fn unfit(&self, key: &[u8], e: TooLarge) -> TooLarge {
         let guard = epoch::pin();
         let (shard, hash) = self.locate(key);
-        let (_, retired) = shard.del(hash, key, || self.now(), &guard);
+        let (_, retired) = shard.getdel(hash, key, || self.now(), &guard);
         collect(&guard, retired);
         e
     }
@@ -2006,11 +2006,44 @@ impl Cache {
         busy
     }
 
-    /// A [`Crawler`] for this cache, with every shard due at once.
-    fn crawler(&self) -> Crawler {
-        Crawler {
-            sched: vec![Sched::default(); self.shards.len()].into_boxed_slice(),
+    /// The schedule of [`crawl`](Self::crawl), with every shard due at once.
+    fn schedule(&self) -> Vec<Sched> {
+        vec![Sched::default(); self.shards.len()]
+    }
+
+    /// One step of the background walk that reclaims expired entries nobody
+    /// reads (see [`spawn_crawler`]): a chunk of every shard whose pass is
+    /// due. Returns whether a pass is still under way, i.e. whether to step
+    /// again soon.
+    fn crawl(&self, sched: &mut [Sched]) -> bool {
+        let now = self.now();
+        let guard = epoch::pin();
+        let mut retired = Retired::default();
+        let mut busy = false;
+        for (shard, s) in self.shards.iter().zip(sched) {
+            if now < s.due || !shard.has_ttl() {
+                continue;
+            }
+            let c = shard.crawl(CRAWL_CHUNK, now, &guard);
+            retired += c.retired;
+            s.scanned += c.scanned;
+            s.expired += c.expired;
+            if !c.done {
+                busy = true;
+                continue;
+            }
+            // At least one in eight expired: there is more to find, sooner.
+            s.wait = if s.expired > 0 && s.expired * 8 >= s.scanned {
+                (s.wait / 2).max(CRAWL_MIN_WAIT)
+            } else {
+                (s.wait * 2).min(CRAWL_MAX_WAIT)
+            };
+            s.due = now + s.wait;
+            s.scanned = 0;
+            s.expired = 0;
         }
+        collect(&guard, retired);
+        busy
     }
 }
 
@@ -2164,14 +2197,8 @@ pub fn make_room() {
     }
 }
 
-/// The schedule of the background walk that reclaims expired entries
-/// nobody reads (see [`spawn_crawler`]). How often a shard is walked
+/// One shard's place in the [crawl](Cache::crawl). How often it is walked
 /// follows how much each pass finds.
-struct Crawler {
-    sched: Box<[Sched]>,
-}
-
-/// One shard's place in the crawl.
 #[derive(Clone, Copy, Debug)]
 struct Sched {
     /// Clock reading at which the next pass may start.
@@ -2191,41 +2218,6 @@ impl Default for Sched {
             scanned: 0,
             expired: 0,
         }
-    }
-}
-
-impl Crawler {
-    /// One step: a chunk of every shard whose pass is due. Returns whether
-    /// a pass is still under way, i.e. whether to step again soon.
-    fn step(&mut self, cache: &Cache) -> bool {
-        let now = cache.now();
-        let guard = epoch::pin();
-        let mut retired = Retired::default();
-        let mut busy = false;
-        for (shard, s) in cache.shards.iter().zip(self.sched.iter_mut()) {
-            if now < s.due || !shard.has_ttl() {
-                continue;
-            }
-            let c = shard.crawl(CRAWL_CHUNK, now, &guard);
-            retired += c.retired;
-            s.scanned += c.scanned;
-            s.expired += c.expired;
-            if !c.done {
-                busy = true;
-                continue;
-            }
-            // At least one in eight expired: there is more to find, sooner.
-            s.wait = if s.expired > 0 && s.expired * 8 >= s.scanned {
-                (s.wait / 2).max(CRAWL_MIN_WAIT)
-            } else {
-                (s.wait * 2).min(CRAWL_MAX_WAIT)
-            };
-            s.due = now + s.wait;
-            s.scanned = 0;
-            s.expired = 0;
-        }
-        collect(&guard, retired);
-        busy
     }
 }
 
@@ -2250,7 +2242,7 @@ impl Crawler {
 pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHandle<()>> {
     let weak = Arc::downgrade(cache);
     cache.keep();
-    let mut crawler = cache.crawler();
+    let mut sched = cache.schedule();
     std::thread::Builder::new()
         .name("oxicache-crawler".into())
         .spawn(move || {
@@ -2273,7 +2265,7 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHan
                         cache.relocate();
                         let start = Instant::now();
                         let busy = loop {
-                            let busy = cache.migrate() | crawler.step(&cache);
+                            let busy = cache.migrate() | cache.crawl(&mut sched);
                             if !busy || start.elapsed() >= CRAWL_BUDGET {
                                 break busy;
                             }
@@ -3955,16 +3947,16 @@ mod tests {
     #[test]
     fn the_crawler_reclaims_what_expire_gave_a_deadline() {
         let c = Cache::for_tests(64 << 20, 4);
-        let mut crawler = c.crawler();
+        let mut sched = c.schedule();
         for i in 0..8_000u32 {
             c.set(format!("p{i}").as_bytes(), b"v").unwrap();
         }
-        assert!(!crawler.step(&c), "no shard has a TTL entry");
+        assert!(!c.crawl(&mut sched), "no shard has a TTL entry");
         for i in (0..8_000u32).step_by(2) {
             assert!(c.expire(format!("p{i}").as_bytes(), 1_000));
         }
         c.advance(1_000);
-        while crawler.step(&c) {}
+        while c.crawl(&mut sched) {}
         assert_eq!(c.len(), 4_000);
         assert_eq!(c.stats().expired, 4_000);
 
@@ -3974,13 +3966,13 @@ mod tests {
                 .unwrap();
         }
         c.advance(CRAWL_MAX_WAIT);
-        while crawler.step(&c) {}
+        while c.crawl(&mut sched) {}
         assert_eq!(c.len(), 12_000);
         for i in (0..8_000u32).step_by(4) {
             assert!(c.expire(format!("q{i}").as_bytes(), 10));
         }
         c.advance(CRAWL_MAX_WAIT);
-        while crawler.step(&c) {}
+        while c.crawl(&mut sched) {}
         assert_eq!(c.len(), 10_000);
         assert_eq!(c.stats().expired, 6_000);
     }
@@ -4123,11 +4115,11 @@ mod tests {
     #[test]
     fn crawler_reclaims_unread_expired_entries() {
         let c = Cache::for_tests(64 << 20, 4);
-        let mut crawler = c.crawler();
+        let mut sched = c.schedule();
         for i in 0..5_000u32 {
             c.set(format!("p{i}").as_bytes(), b"v").unwrap();
         }
-        assert!(!crawler.step(&c), "no shard has a TTL entry");
+        assert!(!c.crawl(&mut sched), "no shard has a TTL entry");
         // One deadline for all, a second off once they are written, however
         // long that takes.
         let deadline = c.now() + 600_000;
@@ -4138,17 +4130,17 @@ mod tests {
         c.advance(deadline - 1_000 - c.now());
         let used = c.used_bytes();
         // Nothing expired yet: one pass over every shard reclaims nothing.
-        while crawler.step(&c) {}
+        while c.crawl(&mut sched) {}
         assert_eq!(c.len(), 25_000);
         // Having found nothing, the next pass waits twice the minimum, even
         // though the entries have expired meanwhile.
-        assert!(crawler.sched.iter().all(|s| s.wait == 2 * CRAWL_MIN_WAIT));
+        assert!(sched.iter().all(|s| s.wait == 2 * CRAWL_MIN_WAIT));
         c.advance(1_500);
-        assert!(!crawler.step(&c));
+        assert!(!c.crawl(&mut sched));
         assert_eq!(c.len(), 25_000);
         c.advance(1_000);
         let mut steps = 1;
-        while crawler.step(&c) {
+        while c.crawl(&mut sched) {
             steps += 1;
         }
         assert!(steps >= 20_000 / 4 / CRAWL_CHUNK, "chunked: {steps} steps");
@@ -4156,11 +4148,11 @@ mod tests {
         assert_eq!(c.stats().expired, 20_000);
         assert!(c.used_bytes() < used / 3);
         // Having found plenty, each shard is due again at the minimum wait.
-        assert!(crawler.sched.iter().all(|s| s.wait == CRAWL_MIN_WAIT));
+        assert!(sched.iter().all(|s| s.wait == CRAWL_MIN_WAIT));
         // A pass that finds nothing backs off.
         c.advance(CRAWL_MIN_WAIT);
-        while crawler.step(&c) {}
-        assert!(crawler.sched.iter().all(|s| s.wait == 2 * CRAWL_MIN_WAIT));
+        while c.crawl(&mut sched) {}
+        assert!(sched.iter().all(|s| s.wait == 2 * CRAWL_MIN_WAIT));
     }
 
     /// A resize that writes stopped moving along, in a cache that is only

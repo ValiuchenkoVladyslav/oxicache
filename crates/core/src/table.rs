@@ -962,7 +962,7 @@ impl Index {
             // most inserts look at two buckets and move nothing.
             if let Some(o) = self.load_old(guard)
                 && o.holds_tag(hash)
-                && !self.move_buckets_of(o, hash)
+                && !self.move_buckets_of(o, self.load(guard), hash)
             {
                 self.rebuild(wr, guard);
             }
@@ -1276,12 +1276,9 @@ impl Index {
     }
 
     /// Move the buckets of `hash` in the outgrown table `o` to the live
-    /// one, out of turn (the step that reaches them later finds them empty).
-    /// Returns false if an entry found no place.
-    fn move_buckets_of(&self, o: &Table, hash: u64) -> bool {
-        let t = self.r.table.load(Relaxed);
-        // SAFETY: the live table, which only this writer replaces.
-        let t = unsafe { &*t };
+    /// one, `t`, out of turn (the step that reaches them later finds them
+    /// empty). Returns false if an entry found no place.
+    fn move_buckets_of(&self, o: &Table, t: &Table, hash: u64) -> bool {
         let [b1, b2] = o.pair(hash);
         self.moving(|| self.move_bucket(o, t, b1) && self.move_bucket(o, t, b2))
     }

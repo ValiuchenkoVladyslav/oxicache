@@ -225,8 +225,8 @@ fn deadlines_hold_and_the_expired_are_not_saved() {
     c.load(file).unwrap();
     assert_eq!(c.len(), 2_000);
     assert!(c.get(&key(1_000)).is_none());
-    let mut crawler = c.crawler();
-    while crawler.step(&c) {}
+    let mut sched = c.schedule();
+    while c.crawl(&mut sched) {}
     assert_eq!((c.len(), c.stats().expired), (1_000, 1_000));
 }
 

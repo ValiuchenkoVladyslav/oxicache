@@ -2607,24 +2607,10 @@ impl Shard {
         }
     }
 
-    /// Remove `key`: whether it was present (an expired entry is removed
-    /// but was not; `now` is read only for an entry with a deadline), and
-    /// what was retired.
-    pub fn del(
-        &self,
-        hash: u64,
-        key: &[u8],
-        now: impl FnOnce() -> u64,
-        guard: &Guard,
-    ) -> (bool, Retired) {
-        let (found, retired) = self.getdel(hash, key, now, guard);
-        (found.is_some(), retired)
-    }
-
-    /// Remove `key` and hand back its entry if it was live: [`del`](Self::del)
-    /// that lends out what it took out, borrowed under `guard` (the entry is
-    /// retired under it, so no reference count is taken). An expired entry
-    /// is removed all the same, but is not handed back.
+    /// Remove `key` and hand back its entry if it was live, borrowed under
+    /// `guard` (the entry is retired under it, so no reference count is taken),
+    /// and what was retired. An expired entry is removed all the same, but is
+    /// not handed back; `now` is read only for an entry with a deadline.
     pub fn getdel<'g>(
         &self,
         hash: u64,
@@ -2729,8 +2715,8 @@ impl Shard {
         (self.take(&mut q), stopped)
     }
 
-    /// [`del`](Self::del) of each `(hash, key)` in turn, in one hold of the
-    /// mutex, handing each one's answer to `found` as it is known. Keep
+    /// Remove each `(hash, key)` in turn as [`getdel`](Self::getdel) does, in
+    /// one hold of the mutex, telling `found` whether it was live. Keep
     /// runs short, as for [`store_many`](Self::store_many).
     pub fn del_many<'k>(
         &self,
