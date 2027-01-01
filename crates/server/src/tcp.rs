@@ -1060,7 +1060,7 @@ impl Session for FramedConn {
     fn flush_deadline(&self, now: Instant, closing: bool) -> Option<Instant> {
         let d = self.deadline(now);
         if closing {
-            d.or_else(|| now.checked_add(AUTH_TIMEOUT))
+            d.or_else(|| now.checked_add(self.slot.auth_timeout))
         } else {
             d
         }
@@ -2240,7 +2240,7 @@ pub(crate) mod tests {
     use std::os::unix::net::UnixStream;
     use std::thread::JoinHandle;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
     use tokio::net::TcpStream;
     use tokio::time::{sleep, timeout};
 
@@ -3530,6 +3530,47 @@ pub(crate) mod tests {
                 .unwrap_or_else(|_| panic!("not closed by the server, {then:?}"))
                 .unwrap_or(drained.len());
             assert!(n < 15 * big.len(), "reply was not cut: {n} bytes, {then:?}");
+        }
+    }
+
+    /// A connection is closed on a frame that is refused once its last answers
+    /// are out. A peer that does not read them holds that up no longer than the
+    /// idle timeout, or the AUTH one if there is none.
+    #[tokio::test]
+    async fn the_last_flush_before_a_refused_connection_closes_is_bounded() {
+        const LIMIT: Duration = Duration::from_millis(500);
+        // Less than `MAX_OUT`, so that the server comes to the refused frame
+        // before it sends any of this, and more than a Unix socket holds
+        // unread (a TCP one may grow to hold it all).
+        let value = vec![7u8; MAX_OUT - 1024];
+        let mut req = Vec::new();
+        frame(&mut req, Op::Auth as u8, b"t");
+        frame(&mut req, Op::Get as u8, b"k");
+        req.extend_from_slice(&wire::encode_header(Op::Get as u8, MAX_FRAME + 1));
+        for (which, opts) in [
+            ("an idle timeout", opts().idle_timeout(Some(LIMIT))),
+            ("none", opts().idle_timeout(None).auth_timeout(LIMIT)),
+        ] {
+            let cache = Arc::new(Cache::for_tests(16 << 20, 1));
+            cache.set(b"k", &value).unwrap();
+            let path = socket_path("refused");
+            let _s = Server::bind_unix(&path, cache, opts).unwrap().start();
+            let mut c = tokio::net::UnixStream::connect(&path).await.unwrap();
+            let start = Instant::now();
+            c.write_all(&req).await.unwrap();
+            // Seen without a read, which would let the server go on.
+            let closed = async {
+                while !c.ready(Interest::READABLE).await.unwrap().is_read_closed() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let closed = timeout(SOON, closed).await;
+            closed.unwrap_or_else(|_| panic!("{which}: still open"));
+            let took = start.elapsed();
+            assert!(
+                took >= LIMIT - Duration::from_millis(50),
+                "{which}: {took:?}"
+            );
         }
     }
 

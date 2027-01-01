@@ -222,6 +222,25 @@ fn set_takes_a_ttl() {
     }
 }
 
+/// Of one key, which is a call of its own, and of several, which are a batch.
+#[test]
+fn persist_removes_the_ttl() {
+    let server = start();
+    let at = ["--addr", &server.local_addr().to_string()];
+    for (keys, persisted, left) in [
+        ("a", "a: persisted\n", "a: no expiry\n"),
+        (
+            "a b",
+            "a: persisted\nb: persisted\n",
+            "a: no expiry\nb: no expiry\n",
+        ),
+    ] {
+        ok(&at, "set --ttl 1h a 1 b 2");
+        assert_eq!(ok(&at, &format!("persist {keys}")), persisted);
+        assert_eq!(ok(&at, &format!("ttl {keys}")), left);
+    }
+}
+
 #[test]
 fn set_takes_an_early_refresh_window() {
     let server = start();
