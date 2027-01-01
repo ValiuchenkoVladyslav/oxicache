@@ -558,7 +558,7 @@ describe("FrameReader", () => {
     const got: number[][] = [];
     for (let i = 0; i < all.length; i++) {
       r.push(all.subarray(i, i + 1));
-      for (let f = r.next(); f; f = r.next()) got.push([f.tag, ...f.body]);
+      for (let f = r.next(); f; f = r.next()) got.push([f.status, ...f.body]);
     }
     expect(got).toEqual([[0, 7, 8, 9], [0, 7, 8, 9], [1]]);
   });

@@ -708,7 +708,7 @@ export function encodeBatchOf(items: readonly Uint8Array[]): Uint8Array {
   return f;
 }
 
-/** One answer inside a BATCH response. */
+/** An answer: a response frame, or one item of a BATCH response. */
 export interface Reply {
   status: number;
   body: Uint8Array;
@@ -758,11 +758,6 @@ export function encodePingFrame(): Uint8Array {
 
 /** What a reader's buffer starts with, in bytes. */
 const BUF = 64 << 10;
-
-export interface Frame {
-  tag: number;
-  body: Uint8Array;
-}
 
 /**
  * Accumulates stream chunks and yields complete frames. The body of a frame
@@ -828,7 +823,7 @@ export class FrameReader {
   }
 
   /** The next complete frame, or null if more input is needed. */
-  next(): Frame | null {
+  next(): Reply | null {
     const d = this.direct;
     if (d !== null) {
       const avail = d.length - this.dpos;
@@ -840,7 +835,7 @@ export class FrameReader {
           if (this.dpos === d.length) this.direct = null;
           return {
             // biome-ignore lint/style/noNonNullAssertion: avail >= HEADER_LEN
-            tag: d[s]!,
+            status: d[s]!,
             body:
               len === 0
                 ? EMPTY
@@ -862,7 +857,7 @@ export class FrameReader {
     this.start = s + HEADER_LEN + len;
     if (this.start === this.end) this.start = this.end = 0;
     // biome-ignore lint/style/noNonNullAssertion: avail >= HEADER_LEN
-    return { tag: b[s]!, body };
+    return { status: b[s]!, body };
   }
 
   /** Body length of the frame header at `s`; the caller checked the bound. */

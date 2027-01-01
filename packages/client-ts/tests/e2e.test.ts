@@ -30,8 +30,8 @@ import {
   encodeRawFrame,
   encodeReplies,
   encodeSetFrame,
-  type Frame,
   FrameReader,
+  type Reply,
 } from "../src/wire";
 import { keyOn, must, until } from "./must";
 import { over } from "./over";
@@ -65,7 +65,7 @@ const iAm = (letter: string) => {
 };
 const hello = iAm("n");
 /** What a server that has nothing to say answers `f`. */
-const nothing = (f: Frame) => (f.tag === Op.Auth ? hello : ok);
+const nothing = (f: Reply) => (f.status === Op.Auth ? hello : ok);
 /** The reply to a GET whose value is the MessagePack `1`. */
 const oneValue = frame(Status.Ok, [1]);
 
@@ -84,11 +84,11 @@ function loses(
 ) {
   const batches: string[][] = [];
   const fake = fakeServer((s, _n, f) => {
-    if (f.tag === Op.Auth) {
+    if (f.status === Op.Auth) {
       s.write(greeting);
       return;
     }
-    expect(f.tag).toBe(Op.Batch);
+    expect(f.status).toBe(Op.Batch);
     // An item is laid out as a reply is.
     const items = decodeReplies(f.body);
     batches.push(items.map((i) => must(Op[i.status])));
@@ -112,7 +112,7 @@ const ignore = () => {
 function goesDown(wantsPings = false) {
   return fakeServer(
     (s, _n, f) => {
-      if (f.tag === Op.Auth) s.write(hello);
+      if (f.status === Op.Auth) s.write(hello);
       else s.end();
     },
     (s, n) => {
@@ -129,7 +129,7 @@ function goesDown(wantsPings = false) {
  * client starts with, is answered here unless it wants those too.
  */
 function fakeServer(
-  onFrame: (s: Conn, n: number, f: Frame) => void,
+  onFrame: (s: Conn, n: number, f: Reply) => void,
   onOpen: (s: Conn, n: number) => void = ignore,
   wantsPings = false,
 ) {
@@ -147,7 +147,7 @@ function fakeServer(
         const r = s.data.reader;
         r.push(chunk);
         for (let f = r.next(); f !== null; f = r.next()) {
-          if (f.tag === Op.Ping && !wantsPings) s.write(ok);
+          if (f.status === Op.Ping && !wantsPings) s.write(ok);
           else onFrame(s, s.data.n, f);
         }
       },
@@ -786,8 +786,8 @@ describe("who the server is", () => {
     // Each connection reaches another server: "a" plus the ordinal.
     const seen: number[] = [];
     const fake = fakeServer((s, n, f) => {
-      if (f.tag !== Op.Auth) {
-        seen.push(f.tag);
+      if (f.status !== Op.Auth) {
+        seen.push(f.status);
         if (n === 0) s.end();
         else s.write(ok);
         return;
@@ -832,8 +832,9 @@ describe("a server that does not speak the protocol", () => {
   test("is hung up on for a frame nobody asked for, and connected to again", async () => {
     // Connection 0 answers its first write with a stray frame in the same one.
     const fake = fakeServer((s, n, f) => {
-      if (n === 0 && f.tag === Op.Set) s.write(new Uint8Array([...ok, ...ok]));
-      else s.write(f.tag === Op.Get ? oneValue : nothing(f));
+      if (n === 0 && f.status === Op.Set)
+        s.write(new Uint8Array([...ok, ...ok]));
+      else s.write(f.status === Op.Get ? oneValue : nothing(f));
     });
     try {
       const t = await dial(fake);
@@ -850,7 +851,7 @@ describe("a server that does not speak the protocol", () => {
 
   test("fails the call it did so for, and no other", async () => {
     const fake = fakeServer((s, n, f) => {
-      if (f.tag === Op.Auth) s.write(hello);
+      if (f.status === Op.Auth) s.write(hello);
       else s.write(n === 0 ? frame(9) : oneValue);
     });
     try {
@@ -901,7 +902,7 @@ describe("reconnect", () => {
   test("in-flight calls are retried once", async () => {
     // Connection 0 hangs up on the first GET; every later one answers it.
     const fake = fakeServer((s, n, f) => {
-      if (f.tag === Op.Auth) s.write(hello);
+      if (f.status === Op.Auth) s.write(hello);
       else if (n === 0) s.end();
       else s.write(oneValue);
     });
@@ -921,7 +922,7 @@ describe("reconnect", () => {
   test("writes that may have been applied are not repeated", async () => {
     // Connection 0 hangs up on the first request; every later one answers.
     const fake = fakeServer((s, n, f) => {
-      if (f.tag === Op.Auth) s.write(hello);
+      if (f.status === Op.Auth) s.write(hello);
       else if (n === 0) s.end();
       else s.write(oneValue);
     });
@@ -941,7 +942,7 @@ describe("reconnect", () => {
 
   test("a take that may have been applied is not repeated", async () => {
     const fake = fakeServer((s, _n, f) => {
-      if (f.tag === Op.Auth) s.write(hello);
+      if (f.status === Op.Auth) s.write(hello);
       else s.end();
     });
     try {
@@ -958,7 +959,7 @@ describe("reconnect", () => {
   test("a retried call is not retried again", async () => {
     // Every connection hangs up on its first request.
     const fake = fakeServer((s, _n, f) => {
-      if (f.tag === Op.Auth) s.write(hello);
+      if (f.status === Op.Auth) s.write(hello);
       else s.end();
     });
     try {
@@ -1034,7 +1035,7 @@ describe("reconnect", () => {
   test("nor is what is no batch", async () => {
     let batches = 0;
     const fake = fakeServer((s, _n, f) => {
-      if (f.tag === Op.Auth) s.write(hello);
+      if (f.status === Op.Auth) s.write(hello);
       else {
         batches++;
         s.end();
@@ -1077,7 +1078,7 @@ describe("reconnect", () => {
     const unauthorized = frame(Status.Unauthorized, [...Buffer.from("nope")]);
     const fake = fakeServer((s, n, f) => {
       if (n === 1 || n === 2) s.write(unauthorized);
-      else if (f.tag === Op.Auth) s.write(hello);
+      else if (f.status === Op.Auth) s.write(hello);
       else if (n === 0) s.end();
       else s.write(oneValue);
     });
@@ -1103,7 +1104,7 @@ describe("reconnect", () => {
   test("status errors do not reconnect", async () => {
     let requests = 0;
     const fake = fakeServer((s, _n, f) => {
-      if (f.tag === Op.Auth) s.write(hello);
+      if (f.status === Op.Auth) s.write(hello);
       else if (requests++ === 0)
         s.write(frame(Status.BadRequest, [...Buffer.from("bad")]));
       else s.write(oneValue);
@@ -1128,7 +1129,7 @@ describe("reconnect", () => {
     // to answer AUTH, so the transport can be closed while it waits.
     const fake = fakeServer((s, n, f) => {
       if (n === 0) {
-        if (f.tag === Op.Auth) s.write(hello);
+        if (f.status === Op.Auth) s.write(hello);
         else s.end();
       } else {
         setTimeout(() => s.write(hello), 100);
@@ -1157,7 +1158,7 @@ describe("reconnect", () => {
     let closed = 0;
     const fake = fakeServer((s, n, f) => {
       if (n === 0) {
-        if (f.tag === Op.Auth) s.write(hello);
+        if (f.status === Op.Auth) s.write(hello);
         else s.end();
       }
     });
@@ -1220,8 +1221,8 @@ describe("reconnect", () => {
     let gets = 0;
     const fake = fakeServer((s, n, f) => {
       if (n > 0) return;
-      if (f.tag === Op.Auth) s.write(hello);
-      else if (f.tag === Op.Get && gets++ === 0) {
+      if (f.status === Op.Auth) s.write(hello);
+      else if (f.status === Op.Get && gets++ === 0) {
         for (const [i, byte] of oneValue.entries())
           setTimeout(() => s.write(new Uint8Array([byte])), 100 * (i + 1));
       }
@@ -1255,7 +1256,7 @@ describe("reconnect", () => {
     // and then left alone.
     let gets = 0;
     const fake = fakeServer((s, _n, f) => {
-      if (f.tag === Op.Auth) s.write(hello);
+      if (f.status === Op.Auth) s.write(hello);
       else gets++;
     });
     try {
@@ -1278,7 +1279,7 @@ describe("reconnect", () => {
       return this.destroy();
     });
     const fake = fakeServer((s, _n, f) => {
-      if (f.tag === Op.Auth) s.write(hello);
+      if (f.status === Op.Auth) s.write(hello);
     });
     try {
       const t = await dial(fake, { silenceMs: 100 });
@@ -1295,8 +1296,11 @@ describe("reconnect", () => {
 
   test("a large request is given longer to be answered", async () => {
     const fake = fakeServer((s, _n, f) => {
-      const late = f.tag === Op.Set ? 500 : 0;
-      setTimeout(() => s.write(f.tag === Op.Auth ? hello : nothing(f)), late);
+      const late = f.status === Op.Set ? 500 : 0;
+      setTimeout(
+        () => s.write(f.status === Op.Auth ? hello : nothing(f)),
+        late,
+      );
     });
     try {
       const t = await dial(fake, { silenceMs: 100 });
@@ -1314,7 +1318,7 @@ describe("reconnect", () => {
     // Connection 1 answers AUTH late; close() runs in the same turn as that
     // answer, after AUTH has resolved but before the reconnect takes the link.
     const fake = fakeServer((s, n, f) => {
-      if (n === 0 && f.tag !== Op.Auth) s.end();
+      if (n === 0 && f.status !== Op.Auth) s.end();
       else setTimeout(() => s.write(nothing(f)), n === 0 ? 0 : 50);
     });
     try {
@@ -1522,7 +1526,7 @@ describe("setbacks", () => {
     // Connection 0 hangs up on the first write; every later connection
     // answers everything.
     const fake = fakeServer((s, n, f) => {
-      if (n === 0 && f.tag !== Op.Auth) s.end();
+      if (n === 0 && f.status !== Op.Auth) s.end();
       else s.write(nothing(f));
     });
     try {
@@ -1770,9 +1774,9 @@ describe("keepalive", () => {
     // Hang up on the PING after the one the client starts with; answer
     // everything after the reconnect.
     let pings = 0;
-    const onFrame = (s: Conn, _n: number, f: Frame) => {
-      if (f.tag === Op.Ping && pings++ === 1) s.end();
-      else s.write(f.tag === Op.Get ? oneValue : nothing(f));
+    const onFrame = (s: Conn, _n: number, f: Reply) => {
+      if (f.status === Op.Ping && pings++ === 1) s.end();
+      else s.write(f.status === Op.Get ? oneValue : nothing(f));
     };
     const fake = fakeServer(onFrame, ignore, true);
     try {
