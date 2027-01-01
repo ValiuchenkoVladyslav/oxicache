@@ -1322,4 +1322,41 @@ mod tests {
         assert!(matches!(refused, Err(Error::RequestTooLarge(_))));
         assert!(c.live().is_empty(), "still dropped");
     }
+
+    /// It is in time, or news, and not left out until it is asked again. Without a
+    /// grace the time ends as the first answers, and so as the others do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_that_answers_as_the_time_ends_is_used() {
+        use oxicache_server::{Cache, Options, Server};
+
+        let one = NonZeroUsize::MIN;
+        let cache = Arc::new(Cache::new(NonZeroUsize::new(1 << 20).unwrap(), one));
+        let servers: Vec<_> = (0..8)
+            .map(|i| {
+                let opts = Options::new("t").identity(&format!("s{i}"), "a");
+                let any = "127.0.0.1:0".parse().unwrap();
+                Server::bind(any, cache.clone(), opts).unwrap().start()
+            })
+            .collect();
+        let addrs: Vec<_> = servers.iter().map(|s| s.local_addr()).collect();
+        let c = unopened(addrs).unwrap();
+        let zone = c.inner.zone();
+        zone.call_up(JOIN_TIMEOUT, JOIN_TIMEOUT, true)
+            .await
+            .unwrap();
+        for round in 0..300 {
+            zone.call_up(JOIN_TIMEOUT, Duration::ZERO, false)
+                .await
+                .unwrap();
+            let start = Instant::now();
+            while c.live().len() < servers.len() {
+                assert!(
+                    start.elapsed() < JOIN_TIMEOUT,
+                    "round {round}: {:?}",
+                    c.live()
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
 }

@@ -29,6 +29,7 @@ This is why every entry needs a TTL, and why a lock here must not guard anything
 | The directory of `--snapshot` cannot be used, and there is a [log](clusters.md#the-invalidation-log) | It starts empty and does not save its cache when it stops | The cache is lost twice, now and at the next restart. A mistyped path does not stop an upgrade. If the directory is back, it is not used before a restart. An older snapshot in it can be loaded later, with old values, if the brokers lose what this server said, or if it runs with another log or none before or after | `oxicache_snapshot_up` is 0, and an error is logged |
 | A snapshot is damaged, or of another version | It loads what is whole, or starts empty | Entries are missing | A warning is logged |
 | It is not certain that a snapshot is still right: it crashed, was away for over an hour, could not say that it leaves, or the snapshot is not the one it left last | It starts empty | A cache that was still good is lost | A warning or an error is logged, but after a crash only that there is no snapshot |
+| The snapshot cannot be saved when it stops, on a full disk say | It stops without | The cache is lost | An error is printed, and the exit code is 1 |
 | What was logged since the snapshot cannot be read within 60 s | It starts empty | The same | An error is logged |
 | The log cannot be reached for 10 s at the start | It starts empty, and without the log for now | The same as in the next row. Old values can also be filled in if its clock is over 10 s ahead of the brokers' | `oxicache_log_up` is 0, and an error is logged |
 | The log is lost while it runs | It goes on, and its updates wait in a queue | Other servers have old values for as long as that lasts, or until their TTL ends if this one crashes or is stopped before the queue is sent | `oxicache_log_up` is 0, `oxicache_log_queued` grows |
@@ -37,7 +38,7 @@ This is why every entry needs a TTL, and why a lock here must not guard anything
 | Another version of oxicache writes to its log | It ignores those entries | It keeps old values of what those servers change, until their TTL ends | `oxicache_log_foreign_total` |
 | The kernel refuses memory for a request of more than 4 MiB | It closes that connection and serves all others | The client is not told why. It sees a lost connection, and does not know what became of the updates it had not had an answer to | A warning is logged, once a minute at most |
 | A new certificate cannot be read on `SIGHUP` | It keeps the old one | The old one may expire | An error is logged |
-| The limit on open files is too low for `--max-conns` | It starts | Connections wait before that number is reached | A warning is logged |
+| The limit on open files is too low for `--max-conns` | It starts, and takes as many connections as leave files for the rest | Connections wait before that number is reached | A warning is logged, and `oxicache_max_connections` is lower |
 | No lease can be granted | It answers a plain miss | Several clients compute the same value | It is not counted |
 
 ## Where the clients regress
@@ -48,7 +49,7 @@ This is why every entry needs a TTL, and why a lock here must not guard anything
 | A zone is down | Another zone is used | The same, and requests take longer | `live()` |
 | A server refuses the client: another token or protocol, or it is not of the zone it is listed in | A client that runs goes on without it. One that starts does so too, [if there is a log](#a-server-that-refuses-some-of-the-clients) | See [below](#a-server-that-refuses-some-of-the-clients) | `live()`, the client's own log, and `oxicache_auth_failures_total` at the server |
 | A server fails during a batch | Its items have the error, and the others their results | The call succeeds though some of its writes failed. **Code that does not look at the result of every item does not find out** | The result of each item |
-| The connection is lost before a read is answered, or a batch of only `get` and `ttl` | It is sent once more, but not if the server had fallen silent | The call takes longer. The server may count the read twice, and draw twice for an early refresh | It is not logged |
+| The connection is lost before a read is answered, or a batch of only `get` and `ttl` | It is sent once more, but not if the server had fallen silent, nor over HTTP: then it fails | The call takes longer. The server may count the read twice, and draw twice for an early refresh | It is not logged |
 | An update is not answered | The key is deleted through the next server. The call fails all the same, but a `del` succeeds if that worked | A value that had just been stored is missed. A `del` can say that there was no such key though there was. If no server can be reached, the old value stays until its TTL ends | The error, which does not tell these apart. If the key could not be deleted, that is logged |
 | DNS fails | The servers known before are used | A new server is not used, and one that is gone is still tried | It is logged |
 | A value is LZ4-compressed, and the TypeScript client reads it over HTTP | It is a miss | It is one every time, until the value is stored without compression | It is logged |
@@ -93,7 +94,8 @@ not come up.
 - the brokers refuse its login, or the log is of another version or is set up to lose entries;
 - the directory of the snapshot cannot be used and there is no log, or none that it can reach. It could not rule out then
   that an old snapshot is loaded later;
-- the file of the snapshot is not one, belongs to another user, or is an old one that cannot be deleted.
+- the file of the snapshot is not one, belongs to another user, or is an old one that cannot be deleted;
+- the system does not let it use io_uring, start its threads or lock the little memory it needs.
 
 **A server ends** if it finds its own data inconsistent, as it could not trust what it serves. It also does if memory is
 refused for its entries, a large `set` over TCP among them, or for small buffers. Nothing makes up for that where it
@@ -105,7 +107,8 @@ happens, so leave it more memory than its capacity.
 - servers are refused, and [no others may take their place](#a-server-that-refuses-some-of-the-clients);
 - an update was not answered. An `add`, `incr`, `decr`, `getdel` or `persist`, a lease and a token bucket are never asked
   for again, since the first time may have counted;
-- a value cannot be decoded. As a miss, a mistake in the code or a damaged value would stay hidden.
+- a value cannot be decoded. As a miss, a mistake in the code or a damaged value would stay hidden. A
+  `getdel` that fails so has deleted it all the same, as it does in TypeScript over HTTP if it is LZ4-compressed.
 
 ## Known gaps
 
@@ -116,8 +119,6 @@ These go wrong in the same way, but nobody decided that they should. They are op
   however much later, the older one is loaded, with values that were changed in the meantime. The same happens if the
   volume is put back from a backup. With a log the server notices, and starts empty. Without one it has nowhere to look
   that up, so do not let it write to the mount point: it then does not start without the volume.
-- **`getdel` in TypeScript over HTTP** answers `null` for a value that is LZ4-compressed, but has deleted it. The value
-  is lost, though that is logged.
 
 ## Adding to this page
 

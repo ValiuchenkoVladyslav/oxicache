@@ -846,6 +846,31 @@ fn an_endless_connection_cap_raises_the_open_file_limit() {
     assert!(log.contains("limit on open files is too low"), "{log}");
 }
 
+/// Connections that take every file there may be leave none to read a certificate
+/// with, or to reach a log that was lost.
+#[test]
+fn a_low_limit_on_open_files_is_not_used_up_by_connections() {
+    let mut c = cmd(&[], &[("OXICACHE_TLS_CERT", SERVER_PEM)]);
+    limit(&mut c, libc::RLIMIT_NOFILE, 128, 200);
+    let mut r = start_cmd(c);
+    let conns: Vec<_> = (0..200)
+        .map(|_| {
+            let mut s = open(r.addr);
+            // One that says nothing is not accepted at once.
+            s.write_all(&[0x16]).unwrap();
+            s
+        })
+        .collect();
+    // It waits for one to close, or tries to accept the next.
+    r.log_until("accept");
+    signal(&r.child, libc::SIGHUP);
+    r.log_until("SIGHUP: ");
+    assert!(r.log.contains("certificate reloaded"), "{}", r.log);
+    assert!(r.log.contains("connection limit reached"), "{}", r.log);
+    drop(conns);
+    r.stop();
+}
+
 const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
 /// Another certificate for the same names, which vouches for itself.
 const RENEWED_PEM: &str = concat!(

@@ -689,6 +689,8 @@ async fn a_server_that_answers_a_batch_short_is_an_error() {
     let miscounting = scripted(|mut socket| async move {
         greet(&mut socket).await;
         while let Some((_, body)) = read_request(&mut socket).await {
+            // So that another server has failed before.
+            tokio::time::sleep(Duration::from_millis(50)).await;
             socket.write_all(&short_replies(&body)).await.unwrap();
         }
     })
@@ -700,6 +702,11 @@ async fn a_server_that_answers_a_batch_short_is_an_error() {
     assert!(keys.iter().any(|k| c.owner(k) == real.addr()));
 
     // The answers cannot be matched to the items, so nothing is answered.
+    let err = c.batch(gets(&keys).0).await.unwrap_err();
+    assert!(matches!(err, Error::Count { .. }), "{err}");
+
+    // And that is the error, not that a server is gone.
+    drop(real);
     let err = c.batch(gets(&keys).0).await.unwrap_err();
     assert!(matches!(err, Error::Count { .. }), "{err}");
 }

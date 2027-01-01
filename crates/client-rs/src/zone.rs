@@ -410,17 +410,15 @@ impl Zone {
         self.open(patience).await?;
         let view = self.view();
         let mut asked = JoinSet::new();
-        for (i, node) in view.nodes.iter().enumerate() {
-            let (node, news) = (node.clone(), self.common.news.clone());
-            asked.spawn(async move {
-                let result = node.client.ping().await;
-                // Also when nobody waits for it any more.
-                if result.is_ok() && node.answered() {
-                    news.notify_one();
-                }
-                (i, result)
-            });
+        for (i, node) in view.nodes.iter().cloned().enumerate() {
+            asked.spawn(async move { (i, node.client.ping().await, node) });
         }
+        let news = self.common.news.clone();
+        let answered = move |node: &Node| {
+            if node.answered() {
+                news.notify_one();
+            }
+        };
         let min = view.min_up(self.common.min_up());
         // The first of a server that is down, and of one that is there but cannot be
         // used.
@@ -433,12 +431,15 @@ impl Zone {
             let Ok(Some(result)) = tokio::time::timeout_at(until, asked.join_next()).await else {
                 break;
             };
-            let (i, result) = joined(result)?;
+            let (i, result, node) = joined(result)?;
             waiting.remove(&i);
             match result {
-                Ok(()) => up += 1,
+                Ok(()) => {
+                    answered(&node);
+                    up += 1;
+                }
                 Err(e) => {
-                    view.nodes[i].drop_out();
+                    node.drop_out();
                     let why = if is_stranger(&e) {
                         &mut wrong
                     } else {
@@ -457,12 +458,19 @@ impl Zone {
         }
         // One may have answered just then.
         while let Some(result) = asked.try_join_next() {
-            if let Ok((i, Ok(()))) = joined(result) {
-                view.nodes[i].answered();
+            if let Ok((_, Ok(()), node)) = joined(result) {
+                node.answered();
             }
         }
-        // They go on, and are news when they answer.
-        asked.detach_all();
+        // They go on, and are news when they answer. Only here, so that none does
+        // before it is dropped, and is left out.
+        tokio::spawn(async move {
+            while let Some(result) = asked.join_next().await {
+                if let Ok((_, Ok(()), node)) = result {
+                    answered(&node);
+                }
+            }
+        });
         self.settle().await;
         let mut is_good = up > 0 && self.is_up();
         if start {

@@ -115,7 +115,8 @@ export type ClusterOptions = ClusterZones & {
    * may differ in their thresholds.
    *
    * It takes the `tcp` transport. Over `http` alone it is an error, and a
-   * value another client compressed is logged as one and read as a miss.
+   * value another client compressed is logged as one and read as a miss,
+   * but for {@link Client.getdel}, which fails.
    */
   readonly compressAbove?: number;
 };

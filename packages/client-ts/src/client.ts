@@ -390,6 +390,11 @@ function ttlLeft(body: Uint8Array): number {
 
 const utf8 = new TextDecoder();
 
+/** A key as a message has it. */
+function quoted(key: Bin): string {
+  return JSON.stringify(typeof key === "string" ? key : utf8.decode(key));
+}
+
 /** A client of a cluster of one or more servers; what `cluster` returns. */
 export class Client {
   constructor(
@@ -610,11 +615,12 @@ export class Client {
    * Remove `key` and return the value it held, or `null` if there was none.
    * The read and the removal are one step on the server, so of several
    * callers racing for a key exactly one gets its value. `T` is not checked
-   * at runtime.
+   * at runtime. A value that cannot be decoded, as one that is compressed over
+   * `http`, is a `DecodeError`, and gone all the same.
    */
   async getdel<T = Value>(key: Bin): Promise<T | null> {
     const r = await this.transport.request(encodeKeyFrame(Op.GetDel, key));
-    return r.status === Status.NotFound ? null : this.value<T>(key, r.body);
+    return r.status === Status.NotFound ? null : this.removed<T>(key, r.body);
   }
 
   /**
@@ -777,9 +783,8 @@ export class Client {
     if (stored[0] !== LZ4_MARK) return stored;
     const c = this.transport.zones.compression;
     if (c !== undefined) return c.decompress(stored);
-    const name = typeof key === "string" ? key : utf8.decode(key);
     console.error(
-      `oxicache: the value of ${JSON.stringify(name)} is LZ4-compressed and is treated as a miss: it was stored by a client with a compression threshold, and only the tcp transport can decompress. Read it over TCP, or store it without compression.`,
+      `oxicache: the value of ${quoted(key)} is LZ4-compressed and is treated as a miss: it was stored by a client with a compression threshold, and only the tcp transport can decompress. Read it over TCP, or store it without compression.`,
     );
     return null;
   }
@@ -788,6 +793,17 @@ export class Client {
   private value<T>(key: Bin, stored: Uint8Array): T | null {
     const plain = this.plain(key, stored);
     return plain === null ? null : decodeValue<T>(plain);
+  }
+
+  /** The same for one that is not stored any more: to take it for a miss would
+   * lose it without the caller knowing. */
+  private removed<T>(key: Bin, stored: Uint8Array): T | null {
+    const isLost =
+      stored[0] === LZ4_MARK && this.transport.zones.compression === undefined;
+    if (!isLost) return this.value<T>(key, stored);
+    throw new DecodeError(
+      `the value of ${quoted(key)} was deleted, and is lost: it is LZ4-compressed, and only the tcp transport can decompress`,
+    );
   }
 
   /** One batch reply as its op's result, or what is wrong with it is thrown. */
@@ -805,8 +821,9 @@ export class Client {
     }
     switch (o.op) {
       case Op.Get:
-      case Op.GetDel:
         return status === Status.NotFound ? null : this.value(o.key, body);
+      case Op.GetDel:
+        return status === Status.NotFound ? null : this.removed(o.key, body);
       case Op.Set:
         return undefined;
       case Op.Add:

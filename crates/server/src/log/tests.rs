@@ -114,9 +114,11 @@ fn an_update_removes_the_other_copies() {
     });
     let ttl = oxicache_core::Ttl::NONE;
     assert_eq!(c.cache.lease_set(token, b"k", b"old", ttl), Ok(false));
-    let stats = &c.log().stats;
-    assert_eq!(stats.removed.load(Relaxed), 1);
-    assert_eq!(b.log().stats.sent.load(Relaxed), 1);
+    // Each is counted right after it is done.
+    let (removed, sent) = (&c.log().stats.removed, &b.log().stats.sent);
+    soon("counted", || {
+        (removed.load(Relaxed), sent.load(Relaxed)) == (1, 1)
+    });
 }
 
 /// A server is who it is in its zone: others may be called the same in theirs.
@@ -269,8 +271,10 @@ fn the_log_comes_back() {
     assert!(last > Duration::from_millis(250), "{last:?}");
     assert!(last < Duration::from_secs(3), "{last:?}");
     assert!(first < last / 2, "{first:?} of {last:?}");
-    assert_eq!(a.log().outbox.len(), 0);
-    assert_eq!(b.log().stats.removed.load(Relaxed), 5_001);
+    // They are counted right after they are gone.
+    let removed = &b.log().stats.removed;
+    soon("counted", || removed.load(Relaxed) == 5_001);
+    soon("sent", || a.log().outbox.len() == 0);
     assert_eq!(b.log().stats.cleared.load(Relaxed), 0);
 }
 
@@ -333,7 +337,7 @@ fn what_expired_unread_empties_the_cache() {
     broker.expire();
     broker.set_down(false);
     soon("emptied", || !b.has("other"));
-    assert_eq!(b.log().stats.cleared.load(Relaxed), 1);
+    soon("counted", || b.log().stats.cleared.load(Relaxed) == 1);
     b.hold(&["again"]);
     later();
     assert!(b.has("again"), "once");
@@ -507,6 +511,33 @@ fn a_server_returns_empty() {
     let back = [a.following.shared.stamp.encode().to_vec(), vec![2]].concat();
     let (_, kept) = restart(&broker, a, "a", || broker.write("t-state-z1", back));
     assert!(!kept);
+}
+
+/// It loaded its snapshot, and then the broker does not say what changed since.
+#[test]
+fn a_server_that_cannot_read_what_it_missed_is_empty() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    let b = Server::start(&broker, "b", "z1");
+    a.hold(&["changed", "same"]);
+    let Server { cache, following } = a;
+    assert!(following.away());
+    let note = following.finish();
+    b.set("changed", "2");
+    soon("sent", || b.log().outbox.len() == 0);
+    let starting = starting(settings(&broker), "a", "z1");
+    let from = starting.check(Some(&note)).unwrap();
+    assert!(from.is_some());
+    broker.set_hung(true);
+    let following = starting.follow(&cache, from).unwrap();
+    let a = Server { cache, following };
+    assert!(!a.has("changed") && !a.has("same"));
+    // It hears of what is changed from then on.
+    broker.set_hung(false);
+    a.following.back();
+    a.hold(&["later"]);
+    b.set("later", "2");
+    soon("read", || !a.has("later"));
 }
 
 /// The directory of its snapshot is gone for one start, and back for the next, with

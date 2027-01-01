@@ -521,7 +521,7 @@ private interface, say) to be scrapeable.
 | `oxicache_slab_moved_bytes_total` | counter | slab chunks that entries were moved into, in bytes |
 | `oxicache_large_bytes` | gauge | pages held by entries too large for the slab |
 | `oxicache_open_connections` | gauge | connections open, of all listeners together |
-| `oxicache_max_connections` | gauge | configured cap on open connections |
+| `oxicache_max_connections` | gauge | cap on open connections: `--max-conns`, or fewer if the limit on open files is too low for that |
 | `oxicache_snapshot_up` | gauge | only with `--snapshot`: 1 if it is in use, 0 if its directory could not be used, so that the server started empty and will not save its cache |
 | `oxicache_uptime_seconds` | gauge | seconds since the server started |
 | `oxicache_build_info{version="…"}` | gauge | always 1; the version is the label |
@@ -579,7 +579,7 @@ a Rust client read a value a TypeScript client wrote:
   `u8 0xc1, u32 len, LZ4 block`, `len` being the length of the MessagePack the block holds, at most
   64 MiB. The first byte alone says so, and a client writes such values only if it is given a
   threshold, but reads them always. The TypeScript client over HTTP cannot decompress: it logs an
-  error and takes the value for a miss;
+  error and takes the value for a miss, but fails a `GETDEL`, which has deleted it;
 - Rust encodes with `rmp-serde` in named mode (`write_named`), so structs are maps keyed by
   field name rather than positional arrays. A `Vec<u8>` is a MessagePack array; wrap it in
   `serde_bytes` for a `bin`;
@@ -718,7 +718,7 @@ client.
 8. Never re-send a `LEASEGET`, an `ADD`, a `GETDEL`, an `INCR`, a `DECR` or a `TAKE` that may have
    reached a server whose connection was then lost (see Leases, Add, Counters and Rate limits), nor a
    `BATCH` with one of them. The shipped clients re-send a `GET`, a `TTL` and a `BATCH` of nothing but
-   these, once.
+   these, once, but not over HTTP.
 9. Send a TTL as whole milliseconds rounded up, at least 1 for any TTL the caller gave — even
    0 — because on the wire 0 means the entry never expires. The shipped clients do.
 10. Give up a connection that brings nothing for some seconds while requests wait on it, and do not
