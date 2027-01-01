@@ -95,6 +95,7 @@ export interface TestServer {
   proc: Subprocess;
   /** Kill the server; resolves once it has exited and its ports are free again. */
   stop(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 let started = 0;
@@ -147,6 +148,7 @@ export async function startServer(
       },
       proc,
       stop,
+      [Symbol.asyncDispose]: stop,
     };
   } catch (e) {
     await stop();
